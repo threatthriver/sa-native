@@ -117,12 +117,39 @@ bool Population::load(const std::string& root, const ImgSet& img, std::string& e
         v.model = lower(f[1]);
         v.txd = lower(f[2]);
         v.type = lower(f[3]);
+        v.handlingId = lower(f[4]);
         v.gameName = f[5];
         v.wheelScaleF = (float)std::atof(f[12].c_str());
         v.wheelScaleR = (float)std::atof(f[13].c_str());
         vehicleByName[v.model] = v.id;
         vehicles[v.id] = v;
       }
+    }
+  }
+  // handling.cfg: vehicle handling parameters.
+  if (readText(root, "data/handling.cfg", t)) {
+    std::stringstream ss(t);
+    std::string l;
+    while (std::getline(ss, l)) {
+      size_t semi = l.find(';');
+      if (semi != std::string::npos) l = l.substr(0, semi);
+      l = trim(l);
+      if (l.empty() || !std::isalnum((unsigned char)l[0])) continue;
+      auto f = splitFields(l);
+      if (f.size() < 22) continue;
+      HandlingData h;
+      h.id = lower(f[0]);
+      h.mass = std::max(100.f, (float)std::atof(f[1].c_str()));
+      h.turnMass = std::max(100.f, (float)std::atof(f[2].c_str()));
+      h.dragMult = std::max(0.1f, (float)std::atof(f[3].c_str()));
+      h.tractionMult = std::clamp((float)std::atof(f[9].c_str()), 0.3f, 2.5f);
+      h.tractionLoss = std::clamp((float)std::atof(f[10].c_str()), 0.2f, 1.2f);
+      h.maxVelocity = std::max(30.f, (float)std::atof(f[13].c_str()));
+      h.engineAccel = std::max(4.f, (float)std::atof(f[14].c_str()));
+      h.driveType = f[16].empty() ? 'R' : (char)std::toupper((unsigned char)f[16][0]);
+      h.brakeDecel = std::max(2.f, (float)std::atof(f[18].c_str()));
+      h.steeringLock = std::clamp((float)std::atof(f[21].c_str()), 15.f, 45.f);
+      handling[h.id] = h;
     }
   }
   // peds.ide: id, model, txd, ped type, stats, anim group, ...

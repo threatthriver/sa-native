@@ -4,7 +4,7 @@ set -euo pipefail
 cd "${0:A:h}"
 mkdir -p build/SANative.app/Contents/MacOS
 clang++ -std=c++17 -O2 -Wall -fobjc-arc \
-  src/main.mm src/world.cpp src/formats.cpp src/collision.cpp src/player.cpp src/atmosphere.cpp src/anim.cpp src/population.cpp \
+  src/main.mm src/world.cpp src/formats.cpp src/collision.cpp src/player.cpp src/atmosphere.cpp src/anim.cpp src/population.cpp src/vehicle.cpp src/paths.cpp \
   -framework Cocoa -framework Metal -framework MetalKit -framework QuartzCore \
   -framework ImageIO -framework CoreGraphics \
   -o build/SANative.app/Contents/MacOS/SANative

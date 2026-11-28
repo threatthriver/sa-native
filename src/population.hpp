@@ -13,8 +13,22 @@ namespace sa {
 
 struct VehicleDef {
   int id = 0;
-  std::string model, txd, type, gameName;  // model/txd lowercase, type "car", "bike", "boat"...
+  std::string model, txd, type, handlingId, gameName;  // model/txd lowercase, type "car", "bike", "boat"...
   float wheelScaleF = 0.7f, wheelScaleR = 0.7f;
+};
+
+struct HandlingData {
+  std::string id;
+  float mass = 1500.f;
+  float turnMass = 3500.f;
+  float dragMult = 2.0f;
+  float tractionMult = 0.75f;
+  float tractionLoss = 0.85f;
+  float maxVelocity = 160.f;   // km/h
+  float engineAccel = 20.f;    // m/s^2
+  float brakeDecel = 8.f;      // m/s^2
+  float steeringLock = 32.f;   // degrees
+  char driveType = 'R';        // F, R, 4
 };
 
 struct PedDef {
@@ -49,6 +63,7 @@ class GameText {
 struct Population {
   std::unordered_map<int, VehicleDef> vehicles;
   std::unordered_map<std::string, int> vehicleByName;
+  std::unordered_map<std::string, HandlingData> handling;
   std::unordered_map<int, PedDef> peds;
   std::unordered_map<std::string, int> pedByName;
   std::vector<std::array<uint8_t, 3>> palette;                            // carcols.dat "col"

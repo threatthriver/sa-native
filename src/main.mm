@@ -26,8 +26,11 @@
 
 #include "anim.hpp"
 #include "atmosphere.hpp"
+#include "paths.hpp"
 #include "player.hpp"
 #include "population.hpp"
+#include "vehicle.hpp"
+#include <climits>
 #include <functional>
 #include <memory>
 #include <random>
@@ -176,6 +179,12 @@ struct ParkedCar {
   float col[2][4];
   bool placed = false;
 };
+struct TrafficCar {
+  ParkedCar car;
+  uint16_t curArea = 0, curNode = 0;
+  uint16_t nextArea = 0, nextNode = 0;
+  float speed = 0, targetSpeed = 12.f, laneOffset = 2.0f;
+};
 
 struct LoadDone {
   int defId;
@@ -232,6 +241,14 @@ class Renderer {
   std::mt19937 rng{12345};
   std::unordered_map<std::string, sa::VehicleOpts> vehOpts;  // by model name; read-only after init
   std::unordered_map<int, ParkedCar> parked;               // by car generator index
+  sa::RoadPaths roadPaths;
+  std::vector<TrafficCar> traffic;
+  float trafficSpawnTimer = 0;
+  bool driving = false;
+  sa::VehicleState activeCar;
+  int nextDrivenKey = -1;
+  std::string vehText;
+  float vehTimer = 0;
   struct Stats {
     float health = 100, armour = 0;
     int money = 0, wanted = 0;
@@ -818,6 +835,11 @@ class Renderer {
       const float zc[4] = {0.86f, 0.86f, 0.86f, a};
       outlined(0, zoneText, RX(32.f) - textWidth(0, zoneText, 1.2f), H - 70.f * S, 1.2f, 1.9f, zc, 1.5f);
     }
+    if (vehTimer > 0 && !vehText.empty()) {
+      float a = std::min(1.f, std::min(vehTimer, 3.5f - vehTimer) * 2.f);
+      const float vc[4] = {0.32f, 0.65f, 0.42f, a};
+      outlined(0, vehText, RX(32.f) - textWidth(0, vehText, 1.1f), H - 102.f * S, 1.1f, 1.8f, vc, 1.5f);
+    }
     draw(hudTextPso, txt[0], fontTex[0]);
     draw(hudTextPso, txt[1], fontTex[1]);
   }
@@ -929,7 +951,10 @@ class Renderer {
     clockHours = 12.0f;
     stats = Stats();
     walkMode = true;
+    driving = false;
+    vehTimer = 0;
     peds.clear();
+    traffic.clear();
     populateNow = true;
     gameStarted = true;
     zoneLabel.clear();
@@ -1415,6 +1440,7 @@ class Renderer {
       if (!world.defs.count(v.id)) world.defs[v.id] = d;
       if (!world.txdParent.count(v.txd)) world.txdParent[v.txd] = "vehicle";
     }
+    roadPaths.load(dataDir);
   }
   const sa::IfpAnim* walkAnimFor(const std::string& group) {
     static const std::pair<const char*, const char*> map[] = {
@@ -1616,21 +1642,174 @@ class Renderer {
     else pc.pos[2] -= gm.minZ;
     pc.placed = true;
   }
-  // Keeps a character's feet point outside the parked cars' boxes.
+  void pickCarColours(int id, uint64_t seed, float col[2][4]) const {
+    int c1 = -1, c2 = -1;
+    auto v = pop.vehicles.find(id);
+    if (v != pop.vehicles.end()) {
+      auto cc = pop.carColours.find(v->second.model);
+      if (cc != pop.carColours.end() && !cc->second.empty()) {
+        auto& pr = cc->second[seed % cc->second.size()];
+        c1 = pr[0], c2 = pr[1];
+      }
+    }
+    for (int k = 0; k < 2; k++) {
+      int ci = k == 0 ? c1 : c2;
+      auto c = ci >= 0 && ci < (int)pop.palette.size() ? pop.palette[ci] : std::array<uint8_t, 3>{200, 200, 200};
+      for (int j = 0; j < 3; j++) col[k][j] = c[j] / 255.f;
+      col[k][3] = 1;
+    }
+  }
+  void updateTraffic(float dt) {
+    for (size_t i = 0; i < traffic.size();) {
+      float dx = traffic[i].car.pos[0] - player.pos.x, dy = traffic[i].car.pos[1] - player.pos.y;
+      if (!carsOn || dx * dx + dy * dy > 165.f * 165.f) {
+        traffic[i] = std::move(traffic.back());
+        traffic.pop_back();
+      } else {
+        i++;
+      }
+    }
+    if (!carsOn || roadPaths.totalVehNodes() == 0) return;
+    float day = std::clamp(atmos.day, 0.f, 1.f);
+    size_t maxTraffic = (size_t)(5 + 6 * day);
+    trafficSpawnTimer -= dt;
+    int tries = populateNow ? 120 : 8;
+    std::uniform_real_distribution<float> U(0.f, 1.f);
+    while (traffic.size() < maxTraffic && (populateNow || trafficSpawnTimer <= 0) && tries-- > 0) {
+      float ang = U(rng) * 6.2831853f, dist = (populateNow ? 22.f : 55.f) + U(rng) * 70.f;
+      float sx = player.pos.x + std::cos(ang) * dist, sy = player.pos.y + std::sin(ang) * dist;
+      int arIdx = sa::RoadPaths::areaAt(sx, sy);
+      const sa::PathArea& ar = roadPaths.area(arIdx);
+      if (ar.vehNodes.empty()) continue;
+      uint16_t bestNode = 0;
+      float bestD2 = 1e30f;
+      for (int k = 0; k < 24; k++) {
+        uint16_t ni = (uint16_t)(rng() % ar.vehNodes.size());
+        const sa::PathNode& nd = ar.vehNodes[ni];
+        if (nd.linkCount == 0) continue;
+        float dx = nd.x - sx, dy = nd.y - sy, d2 = dx * dx + dy * dy;
+        if (d2 < bestD2) bestD2 = d2, bestNode = ni;
+      }
+      if (bestD2 > 45.f * 45.f) continue;
+      const sa::PathNode& n0 = ar.vehNodes[bestNode];
+      if (n0.linkCount == 0 || n0.linkId >= ar.links.size()) continue;
+      uint8_t li = (uint8_t)(rng() % n0.linkCount);
+      if ((size_t)n0.linkId + li >= ar.links.size()) continue;
+      sa::PathLink lk = ar.links[n0.linkId + li];
+      if (!roadPaths.validVehNode(lk.area, lk.node)) continue;
+      const sa::PathNode& n1 = roadPaths.getVehNode(lk.area, lk.node);
+      float sdx = n1.x - n0.x, sdy = n1.y - n0.y, sl = std::hypot(sdx, sdy);
+      if (sl < 2.0f) continue;
+      float lane = 1.9f;
+      float px = n0.x + (sdy / sl) * lane, py = n0.y - (sdx / sl) * lane;
+      bool tooClose = false;
+      for (auto& tc : traffic) {
+        float cdx = tc.car.pos[0] - px, cdy = tc.car.pos[1] - py;
+        if (cdx * cdx + cdy * cdy < 12.f * 12.f) { tooClose = true; break; }
+      }
+      if (tooClose) continue;
+      auto names = pop.groupNames(pop.carGroups, "CASUAL_POOR", std::max(1, pop.cityAt(px, py)));
+      if (names.empty()) break;
+      auto f = pop.vehicleByName.find(names[rng() % names.size()]);
+      if (f == pop.vehicleByName.end()) continue;
+      auto v = pop.vehicles.find(f->second);
+      if (v == pop.vehicles.end() || v->second.type != "car") continue;
+
+      TrafficCar tc;
+      tc.car.id = f->second;
+      tc.car.pos[0] = px, tc.car.pos[1] = py, tc.car.pos[2] = n0.z;
+      tc.car.angle = std::atan2(-sdx, sdy);
+      pickCarColours(tc.car.id, rng(), tc.car.col);
+      tc.curArea = (uint16_t)arIdx, tc.curNode = bestNode;
+      tc.nextArea = lk.area, tc.nextNode = lk.node;
+      tc.laneOffset = lane;
+      tc.targetSpeed = 10.f + U(rng) * 5.f;
+      tc.speed = tc.targetSpeed * 0.7f;
+      traffic.push_back(tc);
+      trafficSpawnTimer = 0.45f;
+    }
+
+    for (size_t i = 0; i < traffic.size(); i++) {
+      TrafficCar& tc = traffic[i];
+      if (!roadPaths.validVehNode(tc.nextArea, tc.nextNode)) continue;
+      const sa::PathNode& dst = roadPaths.getVehNode(tc.nextArea, tc.nextNode);
+      const sa::PathNode& src = roadPaths.validVehNode(tc.curArea, tc.curNode) ? roadPaths.getVehNode(tc.curArea, tc.curNode) : dst;
+      float sdx = dst.x - src.x, sdy = dst.y - src.y, sl = std::hypot(sdx, sdy);
+      float tx = dst.x + (sl > 1.f ? (sdy / sl) * tc.laneOffset : 0.f);
+      float ty = dst.y - (sl > 1.f ? (sdx / sl) * tc.laneOffset : 0.f);
+
+      float dx = tx - tc.car.pos[0], dy = ty - tc.car.pos[1], dist = std::hypot(dx, dy);
+      if (dist < 4.5f) {
+        const sa::PathArea& ar = roadPaths.area(tc.nextArea);
+        if (dst.linkCount > 0 && dst.linkId < ar.links.size()) {
+          std::vector<sa::PathLink> choices;
+          for (uint8_t k = 0; k < dst.linkCount && (size_t)dst.linkId + k < ar.links.size(); k++) {
+            sa::PathLink cand = ar.links[dst.linkId + k];
+            if (!roadPaths.validVehNode(cand.area, cand.node)) continue;
+            if (cand.area == tc.curArea && cand.node == tc.curNode && dst.linkCount > 1) continue;
+            choices.push_back(cand);
+          }
+          if (!choices.empty()) {
+            sa::PathLink pick = choices[rng() % choices.size()];
+            tc.curArea = tc.nextArea, tc.curNode = tc.nextNode;
+            tc.nextArea = pick.area, tc.nextNode = pick.node;
+          }
+        }
+      }
+
+      float wantAngle = std::atan2(-dx, dy);
+      float diff = std::remainder(wantAngle - tc.car.angle, 6.2831853f);
+      tc.car.angle = std::remainder(tc.car.angle + std::clamp(diff, -2.6f * dt, 2.6f * dt), 6.2831853f);
+
+      float fx = -std::sin(tc.car.angle), fy = std::cos(tc.car.angle);
+      bool blocked = false;
+      auto checkAhead = [&](float ox, float oy, float minDist) {
+        float ax = ox - tc.car.pos[0], ay = oy - tc.car.pos[1];
+        float fwd = ax * fx + ay * fy;
+        if (fwd > 0 && fwd < minDist) {
+          float lat = std::fabs(ax * fy - ay * fx);
+          if (lat < 2.3f) blocked = true;
+        }
+      };
+      if (!driving) checkAhead(player.pos.x, player.pos.y, 8.f);
+      else checkAhead(activeCar.pos.x, activeCar.pos.y, 11.f);
+      for (size_t j = 0; j < traffic.size() && !blocked; j++) {
+        if (i != j) checkAhead(traffic[j].car.pos[0], traffic[j].car.pos[1], 11.f);
+      }
+      for (auto& kv : parked) {
+        if (blocked) break;
+        checkAhead(kv.second.pos[0], kv.second.pos[1], 9.f);
+      }
+      float wantSpeed = blocked ? 0.f : tc.targetSpeed * (std::fabs(diff) > 0.5f ? 0.55f : 1.0f);
+      float accel = wantSpeed > tc.speed ? 6.0f : 14.0f;
+      tc.speed += std::clamp(wantSpeed - tc.speed, -accel * dt, accel * dt);
+
+      tc.car.pos[0] += fx * tc.speed * dt;
+      tc.car.pos[1] += fy * tc.speed * dt;
+      auto it = models.find(tc.car.id);
+      if (it != models.end() && it->second.state == 1) {
+        sa::Hit h;
+        float gz;
+        if (groundAt(tc.car.pos[0], tc.car.pos[1], tc.car.pos[2] + 3.f, tc.car.pos[2] - 6.f, h, gz))
+          tc.car.pos[2] = gz - it->second.minZ;
+        tc.car.placed = true;
+      }
+    }
+  }
+  // Keeps a character's feet point outside parked and traffic cars' boxes.
   void pushOutOfCars(sa::V3& p, float radius) {
-    for (auto& kv : parked) {
-      const ParkedCar& pc = kv.second;
-      if (!pc.placed) continue;
+    auto pushOne = [&](const ParkedCar& pc) {
+      if (!pc.placed) return;
       auto it = models.find(pc.id);
-      if (it == models.end() || it->second.state != 1) continue;
+      if (it == models.end() || it->second.state != 1) return;
       const GpuModel& gm = it->second;
       float dx = p.x - pc.pos[0], dy = p.y - pc.pos[1];
-      if (dx * dx + dy * dy > 64.f) continue;
+      if (dx * dx + dy * dy > 64.f) return;
       float c = std::cos(pc.angle), s = std::sin(pc.angle);
       float lx = dx * c + dy * s, ly = -dx * s + dy * c, lz = p.z - pc.pos[2];
-      if (lz < gm.bmin[2] - 0.5f || lz > gm.bmax[2] - 0.2f) continue;
+      if (lz < gm.bmin[2] - 0.5f || lz > gm.bmax[2] - 0.2f) return;
       float x0 = gm.bmin[0] - radius, x1 = gm.bmax[0] + radius, y0 = gm.bmin[1] - radius, y1 = gm.bmax[1] + radius;
-      if (lx <= x0 || lx >= x1 || ly <= y0 || ly >= y1) continue;
+      if (lx <= x0 || lx >= x1 || ly <= y0 || ly >= y1) return;
       float pushes[4] = {lx - x0, x1 - lx, ly - y0, y1 - ly};
       int m = (int)(std::min_element(pushes, pushes + 4) - pushes);
       if (m == 0) lx = x0;
@@ -1639,7 +1818,9 @@ class Renderer {
       else ly = y1;
       p.x = pc.pos[0] + lx * c - ly * s;
       p.y = pc.pos[1] + lx * s + ly * c;
-    }
+    };
+    for (auto& kv : parked) pushOne(kv.second);
+    for (auto& tc : traffic) pushOne(tc.car);
   }
   void updateZone(float dt) {
     const sa::Zone* z = pop.zoneAt(player.pos.x, player.pos.y, player.pos.z);
@@ -1651,6 +1832,93 @@ class Renderer {
       if (!t.empty()) zoneText = t;
     }
     zoneTimer = std::max(0.f, zoneTimer - dt);
+    vehTimer = std::max(0.f, vehTimer - dt);
+  }
+  int nearestParkedCar(float maxDist) const {
+    int best = INT_MIN;
+    float bestD2 = maxDist * maxDist;
+    for (auto& kv : parked) {
+      const ParkedCar& pc = kv.second;
+      if (!pc.placed) continue;
+      float dx = pc.pos[0] - player.pos.x, dy = pc.pos[1] - player.pos.y, dz = pc.pos[2] - player.pos.z;
+      float d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 < bestD2) bestD2 = d2, best = kv.first;
+    }
+    for (size_t i = 0; i < traffic.size(); i++) {
+      const ParkedCar& pc = traffic[i].car;
+      if (!pc.placed) continue;
+      float dx = pc.pos[0] - player.pos.x, dy = pc.pos[1] - player.pos.y, dz = pc.pos[2] - player.pos.z;
+      float d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 < bestD2) bestD2 = d2, best = 1000000 + (int)i;
+    }
+    return best;
+  }
+  const sa::HandlingData& handlingFor(int defId) const {
+    static const sa::HandlingData kDefault;
+    auto vit = pop.vehicles.find(defId);
+    if (vit == pop.vehicles.end()) return kDefault;
+    auto hit = pop.handling.find(vit->second.handlingId);
+    return hit == pop.handling.end() ? kDefault : hit->second;
+  }
+  void toggleVehicle() {
+    if (!walkMode) return;
+    if (driving) {
+      float rx = std::cos(activeCar.angle), ry = std::sin(activeCar.angle);
+      float ex = activeCar.pos.x - rx * (activeCar.halfW + 0.65f);
+      float ey = activeCar.pos.y - ry * (activeCar.halfW + 0.65f);
+      sa::Hit h;
+      float gz;
+      if (!groundAt(ex, ey, activeCar.pos.z + 2.f, activeCar.pos.z - 5.f, h, gz)) {
+        ex = activeCar.pos.x + rx * (activeCar.halfW + 0.65f);
+        ey = activeCar.pos.y + ry * (activeCar.halfW + 0.65f);
+        if (!groundAt(ex, ey, activeCar.pos.z + 2.f, activeCar.pos.z - 5.f, h, gz)) gz = activeCar.pos.z + activeCar.minZ;
+      }
+      player.pos = {ex, ey, gz + 0.05f};
+      player.vel = {0, 0, 0};
+      player.heading = activeCar.angle + 1.5707963f;
+      player.grounded = true;
+      ParkedCar pc;
+      pc.id = activeCar.defId;
+      pc.pos[0] = activeCar.pos.x, pc.pos[1] = activeCar.pos.y, pc.pos[2] = activeCar.pos.z;
+      pc.angle = activeCar.angle;
+      std::memcpy(pc.col, activeCar.col, sizeof pc.col);
+      pc.placed = true;
+      parked[nextDrivenKey--] = pc;
+      driving = false;
+      return;
+    }
+    int key = nearestParkedCar(4.2f);
+    if (key == INT_MIN) return;
+    bool fromTraffic = key >= 1000000;
+    ParkedCar pc = fromTraffic ? traffic[(size_t)(key - 1000000)].car : parked[key];
+    auto it = models.find(pc.id);
+    if (it == models.end() || it->second.state != 1) return;
+    const GpuModel& gm = it->second;
+    activeCar = sa::VehicleState();
+    activeCar.defId = pc.id;
+    activeCar.pos = {pc.pos[0], pc.pos[1], pc.pos[2]};
+    activeCar.angle = pc.angle;
+    activeCar.minZ = gm.minZ;
+    activeCar.halfW = std::max(0.6f, 0.5f * (gm.bmax[0] - gm.bmin[0]));
+    activeCar.halfL = std::max(1.2f, 0.5f * (gm.bmax[1] - gm.bmin[1]));
+    std::memcpy(activeCar.col, pc.col, sizeof activeCar.col);
+    activeCar.grounded = true;
+    if (fromTraffic) {
+      size_t idx = (size_t)(key - 1000000);
+      traffic[idx] = std::move(traffic.back());
+      traffic.pop_back();
+    } else {
+      parked.erase(key);
+    }
+    driving = true;
+    cam.yaw = activeCar.angle + 1.5707963f;
+    cam.pitch = -0.18f;
+    auto vit = pop.vehicles.find(activeCar.defId);
+    if (vit != pop.vehicles.end()) {
+      std::string name = pop.text.get(vit->second.gameName);
+      if (name.empty()) name = vit->second.gameName;
+      if (!name.empty()) vehText = name, vehTimer = 3.5f;
+    }
   }
   ~Renderer() { stopWorkers(); }
 
@@ -1965,14 +2233,17 @@ class Renderer {
     std::vector<Visible> vis;
     std::vector<std::pair<float, int>> pending;
     cull(aspect, vis, pending);
-    if (walkMode)
-      for (auto& kv : parked) {
-        GpuModel& gm = models[kv.second.id];
-        if (gm.state != 0 || gm.requestedFrame == frameNo) continue;
+    if (walkMode) {
+      auto queueCar = [&](int id, const float* pos) {
+        GpuModel& gm = models[id];
+        if (gm.state != 0 || gm.requestedFrame == frameNo) return;
         gm.requestedFrame = frameNo;
-        float dx = kv.second.pos[0] - cam.pos[0], dy = kv.second.pos[1] - cam.pos[1];
-        pending.push_back({std::sqrt(dx * dx + dy * dy), kv.second.id});
-      }
+        float dx = pos[0] - cam.pos[0], dy = pos[1] - cam.pos[1];
+        pending.push_back({std::sqrt(dx * dx + dy * dy), id});
+      };
+      for (auto& kv : parked) queueCar(kv.second.id, kv.second.pos);
+      for (auto& tc : traffic) queueCar(tc.car.id, tc.car.pos);
+    }
     std::sort(pending.begin(), pending.end());
     lap(1);
     if (async) pumpStreaming(pending);
@@ -2096,7 +2367,7 @@ class Renderer {
         for (auto& sub : gm.subs) drawSub(gm, sub, du, false);
       }
     };
-    if (walkMode && playerChar.tpl) {
+    if (walkMode && !driving && playerChar.tpl) {
       drawChar(playerChar, player.pos, player.heading);
       shadows.push_back({player.pos, player.grounded});
     }
@@ -2131,23 +2402,46 @@ class Renderer {
       if (sub.role) std::copy(pc.col[sub.role - 1], pc.col[sub.role - 1] + 3, tinted.color);
       drawSub(gm, tinted, du, blend);
     };
-    if (walkMode)
-      for (auto& kv : parked) {
-        ParkedCar& pc = kv.second;
+    if (walkMode) {
+      auto drawCar = [&](const ParkedCar& pc) {
         GpuModel& gm = models[pc.id];
-        if (gm.state != 1) continue;
-        if (!pc.placed) settleCar(pc, gm);
+        if (gm.state != 1) return;
         float dx = pc.pos[0] - cam.pos[0], dy = pc.pos[1] - cam.pos[1];
         float dist = std::sqrt(dx * dx + dy * dy);
         float fw[3];
         cam.forward(fw);
-        if (dx * fw[0] + dy * fw[1] < -6.f) continue;
+        if (dx * fw[0] + dy * fw[1] < -6.f) return;
         [enc setVertexBuffer:gm.vb offset:0 atIndex:0];
         for (size_t si = 0; si < gm.subs.size(); si++) {
           if (gm.subs[si].blend) carBlended.push_back({&pc, si, dist});
           else drawCarSub(pc, gm, gm.subs[si], false);
         }
+      };
+      for (auto& kv : parked) {
+        if (!kv.second.placed && models[kv.second.id].state == 1) settleCar(kv.second, models[kv.second.id]);
+        drawCar(kv.second);
       }
+      for (auto& tc : traffic) drawCar(tc.car);
+      if (driving) {
+        auto it = models.find(activeCar.defId);
+        if (it != models.end() && it->second.state == 1) {
+          const GpuModel& gm = it->second;
+          Mat4 m;
+          activeCar.modelMatrix(m.m);
+          [enc setVertexBuffer:gm.vb offset:0 atIndex:0];
+          for (size_t si = 0; si < gm.subs.size(); si++) {
+            const GpuSub& sub = gm.subs[si];
+            if (sub.blend) continue;
+            DrawU du;
+            du.model = m;
+            du.flags[2] = 1, du.flags[3] = 0;
+            GpuSub tinted = sub;
+            if (sub.role) std::copy(activeCar.col[sub.role - 1], activeCar.col[sub.role - 1] + 3, tinted.color);
+            drawSub(gm, tinted, du, false);
+          }
+        }
+      }
+    }
 
     lap(5);
     buildGrass();
@@ -2237,6 +2531,25 @@ class Renderer {
       [enc setVertexBuffer:gm.vb offset:0 atIndex:0];
       drawCarSub(*b.car, gm, gm.subs[b.sub], true);
     }
+    if (walkMode && driving) {
+      auto it = models.find(activeCar.defId);
+      if (it != models.end() && it->second.state == 1) {
+        const GpuModel& gm = it->second;
+        Mat4 m;
+        activeCar.modelMatrix(m.m);
+        [enc setVertexBuffer:gm.vb offset:0 atIndex:0];
+        for (size_t si = 0; si < gm.subs.size(); si++) {
+          const GpuSub& sub = gm.subs[si];
+          if (!sub.blend) continue;
+          DrawU du;
+          du.model = m;
+          du.flags[2] = 1, du.flags[3] = 0;
+          GpuSub tinted = sub;
+          if (sub.role) std::copy(activeCar.col[sub.role - 1], activeCar.col[sub.role - 1] + 3, tinted.color);
+          drawSub(gm, tinted, du, true);
+        }
+      }
+    }
     lap(5);
     if (hudOn)
       drawHud(enc, (float)rp.colorAttachments[0].texture.width, (float)rp.colorAttachments[0].texture.height);
@@ -2257,13 +2570,14 @@ static void placePlayer(Renderer& r, float x, float y) {
   r.player.grounded = false;
 }
 
-// Third-person camera orbiting the player, pulled in when a wall is in the way.
+// Third-person camera orbiting the player or driven car, pulled in when a wall is in the way.
 static void followCamera(Renderer& r) {
   Camera& c = r.cam;
   float f[3];
   c.forward(f);
-  sa::V3 target{r.player.pos.x, r.player.pos.y, r.player.pos.z + 1.55f};
-  float dist = 4.6f;
+  sa::V3 target = r.driving ? sa::V3{r.activeCar.pos.x, r.activeCar.pos.y, r.activeCar.pos.z + r.activeCar.minZ + 1.5f}
+                            : sa::V3{r.player.pos.x, r.player.pos.y, r.player.pos.z + 1.55f};
+  float dist = r.driving ? 6.2f : 4.6f;
   sa::V3 want{target.x - f[0] * dist, target.y - f[1] * dist, target.z - f[2] * dist};
   sa::Hit h = r.collision.raycast(target, want);
   float t = h.hit ? std::max(0.08f, h.t - 0.25f / dist) : 1.0f;
@@ -2277,7 +2591,7 @@ static void tickClock(Renderer& r, float dt) {
   if (r.clockRunning) r.clockHours = std::fmod(r.clockHours + dt / 60.0f, 24.0f);
 }
 
-static void stepGame(Renderer& r, const sa::PlayerInput& in, float dt) {
+static void stepGame(Renderer& r, const sa::PlayerInput& in, float dt, const sa::VehicleInput* vehIn = nullptr) {
   auto t0 = Clock::now();
   struct Stop {
     Renderer& r;
@@ -2288,17 +2602,32 @@ static void stepGame(Renderer& r, const sa::PlayerInput& in, float dt) {
   if (!r.walkMode) return;
   auto ms = [](Clock::time_point a) { return std::chrono::duration<double, std::milli>(Clock::now() - a).count(); };
   auto ta = Clock::now();
-  r.player.update(r.collision, in, dt);
-  r.pushOutOfCars(r.player.pos, 0.35f);
-  r.updateCharacter(dt);
+  if (r.driving) {
+    sa::VehicleInput vi = vehIn ? *vehIn : sa::VehicleInput{};
+    r.activeCar.update(r.collision, r.handlingFor(r.activeCar.defId), vi, dt);
+    r.player.pos = r.activeCar.pos;
+    if (std::fabs(r.activeCar.speed) > 1.5f) {
+      float wantYaw = r.activeCar.angle + (r.activeCar.speed >= 0 ? 1.5707963f : -1.5707963f);
+      float diff = std::remainder(wantYaw - r.cam.yaw, 6.2831853f);
+      r.cam.yaw += diff * std::min(1.0f, 2.2f * dt);
+    }
+  } else {
+    r.player.update(r.collision, in, dt);
+    r.pushOutOfCars(r.player.pos, 0.35f);
+    r.updateCharacter(dt);
+  }
   r.stepProf[0] = ms(ta), ta = Clock::now();
   r.updateZone(dt);
   r.updateParkedCars(dt);
+  r.updateTraffic(dt);
   r.stepProf[1] = ms(ta), ta = Clock::now();
   r.updatePeds(dt);
   r.stepProf[2] = ms(ta);
   r.updateGrass(220);
-  if (r.player.pos.z < -60) placePlayer(r, 2495, -1687);
+  if (r.player.pos.z < -60) {
+    r.driving = false;
+    placePlayer(r, 2495, -1687);
+  }
   followCamera(r);
 }
 
@@ -2347,6 +2676,7 @@ static void teleport(Camera& c, int slot) {
 
 static void teleportAny(Renderer& r, int slot) {
   if (slot < 0 || slot >= (int)(sizeof kSpots / sizeof kSpots[0])) return;
+  r.driving = false;
   if (r.walkMode) {
     placePlayer(r, kSpots[slot].wx, kSpots[slot].wy);
     r.cam.pitch = -0.2f;
@@ -2403,8 +2733,9 @@ static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
       idle.camYaw = r.cam.yaw;
       if (i >= 120) idle.forward = gSnapFwd, idle.strafe = gSnapStrafe, idle.sprint = gSnapSprint, idle.walk = gSnapWalk;
       stepGame(r, idle, 1 / 60.f);
-      if (i == 1) {  // load the parked cars' models before the peds start walking about
+      if (i == 1) {  // load the parked and traffic cars' models before the peds start walking about
         for (auto& kv : r.parked) r.loadModel(kv.second.id);
+        for (auto& tc : r.traffic) r.loadModel(tc.car.id);
       }
     }
   }
@@ -2435,8 +2766,8 @@ static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
   {
     int cars = 0;
     for (auto& kv : r.parked) cars += kv.second.placed;
-    std::fprintf(stderr, "population: %zu peds, %d parked cars, player %s, zone \"%s\"\n", r.peds.size(), cars,
-                 r.playerIsCJ ? "CJ" : "fam1", r.zoneText.c_str());
+    std::fprintf(stderr, "population: %zu peds, %d parked cars, %zu traffic cars, player %s, zone \"%s\"\n", r.peds.size(), cars,
+                 r.traffic.size(), r.playerIsCJ ? "CJ" : "fam1", r.zoneText.c_str());
   }
   std::fprintf(stderr, "snapshot %s: %d instances, %d draws, %d models loaded (%.0f ms load, %.1f ms frame)\n",
                ok ? "saved" : "FAILED", r.lastVisible, r.lastDraws, r.loadedModels, loadMs, frameMs);
@@ -2496,11 +2827,16 @@ static void setCapture(bool on) {
     if (k == 5) r.grassOn = !r.grassOn;                                  // G  grass on / off
     if (k == 35) r.pedsOn = !r.pedsOn;                                   // P  pedestrians on / off
     if (k == 9) r.carsOn = !r.carsOn;                                    // V  parked cars on / off
-    if (k == 3) {                                                     // F: walk <-> fly
-      r.walkMode = !r.walkMode;
-      if (r.walkMode) {
-        placePlayer(r, r.cam.pos[0], r.cam.pos[1]);
-        r.cam.pitch = -0.2f;
+    if (k == 36 || k == 76) r.toggleVehicle();                           // Enter: enter / exit car
+    if (k == 3) {                                                        // F: enter/exit car if near, else walk <-> fly
+      if (r.driving || (r.walkMode && r.nearestParkedCar(4.2f) != INT_MIN)) {
+        r.toggleVehicle();
+      } else {
+        r.walkMode = !r.walkMode;
+        if (r.walkMode) {
+          placePlayer(r, r.cam.pos[0], r.cam.pos[1]);
+          r.cam.pitch = -0.2f;
+        }
       }
     }
   }
@@ -2618,6 +2954,13 @@ static void setCapture(bool on) {
   }
   if (r.inMenu) {
     r.tickMenu(dt);
+  } else if (r.walkMode && r.driving) {
+    sa::PlayerInput unused;
+    sa::VehicleInput vi;
+    vi.throttle = (has(13) || has(126) ? 1.f : 0.f) - (has(1) || has(125) ? 1.f : 0.f);
+    vi.steer = (has(0) || has(123) ? 1.f : 0.f) - (has(2) || has(124) ? 1.f : 0.f);
+    vi.handbrake = has(49);
+    stepGame(r, unused, dt, &vi);
   } else if (r.walkMode) {
     sa::PlayerInput in;
     in.forward = (has(13) || has(126) ? 1.f : 0.f) - (has(1) || has(125) ? 1.f : 0.f);
@@ -2657,8 +3000,9 @@ static void setCapture(bool on) {
   if (since > 0.5) {
     self.window.title = [NSString
         stringWithFormat:@"SA Native  |  %.0f fps (worst %.0f ms)  |  %s  |  pos %.0f %.0f %.0f  |  %d objects, %d "
-                         @"draws  |  %d streaming  |  %02d:%02d  |  F: walk/fly, 1-5: teleport, ,/. time, T: freeze time",
-                         _frames / since, _worstMs, r.walkMode ? "on foot" : "flying",
+                         @"draws  |  %d streaming  |  %02d:%02d  |  F/Enter: car, 1-5: teleport, ,/. time",
+                         _frames / since, _worstMs,
+                         r.driving ? "driving" : (r.walkMode ? "on foot" : "flying"),
                          r.walkMode ? r.player.pos.x : c.pos[0], r.walkMode ? r.player.pos.y : c.pos[1],
                          r.walkMode ? r.player.pos.z : c.pos[2], r.lastVisible, r.lastDraws, r.lastPending, (int)r.clockHours,
                          (int)((r.clockHours - std::floor(r.clockHours)) * 60)];

@@ -29,7 +29,8 @@ Order is by visual and playable payoff. `[x]` = done and verified, `[ ]` = not s
     using the game's art, fonts and GXT text
 
 ## Next session (in this order)
-- [ ] Enter and drive cars (handling.cfg), then moving traffic on paths (nodes*.dat)
+- [x] Enter and drive cars (`handling.cfg`)
+- [x] Moving traffic on paths (`NODES*.DAT`)
 - [ ] Peds reacting to the player (bumping, fleeing), ped-to-ped avoidance
 - [ ] Grass density and type per ground surface from `plants.dat`, plus trees and bushes from `procobj.dat`
 - [ ] Shoreline fade on water, real shadow maps

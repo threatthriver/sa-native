@@ -41,7 +41,8 @@ renders a menu page offscreen.
 | Option | Walk | |
 | Space | Jump | Up (E also) |
 | Q / C | | Down |
-| F | Switch to flying | Land here on foot |
+| Enter / F (near car) | Enter or exit parked car (W/S drive, A/D steer, Space handbrake) | |
+| F (away from car) | Switch to flying | Land here on foot |
 | 1-5 | Grove Street, Downtown LS, San Fierro, Las Venturas, Mount Chiliad | same |
 | [ / ] | Draw distance | same |
 | , / . | Time back / forward one hour | same |
@@ -77,6 +78,8 @@ checks the vehicle, ped, colour, car-generator, zone and GXT loaders, and that e
 - Pedestrians from pedgrp.dat (Families members in Ganton) that spawn on pavement and wander with walk styles
   per ped type
 - Parked cars from the map's car generators: vehicles.ide models with wheels, carcols.dat paint, paint shading
+- Moving AI traffic driving on the road network from data/Paths/NODES*.DAT
+- Entering, driving, and exiting cars using handling.cfg parameters, 4-wheel ground slope/pitch/roll, and wall collision
 - Grass from the game's grass models
 - HUD in the original layout with the game's fonts and hud.txd sprites: clock, fist icon, health bar, money,
   radar ring with player and north blips, and area names from info.zon + american.gxt
@@ -85,5 +88,5 @@ checks the vehicle, ped, colour, car-generator, zone and GXT loaders, and that e
 
 ## Not implemented yet
 
-Saving and loading, audio options, Driving and entering cars, moving traffic, ped reactions (they ignore the player), clothes shopping, combat and
+Saving and loading, audio options, ped reactions (they ignore the player), clothes shopping, combat and
 weapons, the mission script VM (main.scm), audio, menus, weather (rain, storms), shadow maps, interiors, saving.

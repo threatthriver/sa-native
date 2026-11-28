@@ -8,8 +8,8 @@ int main(int argc, char** argv) {
   img.add(sa::resolvePath(root, "models/gta3.img"));
   sa::Population p;
   if (!p.load(root, img, err)) { std::printf("FAIL %s\n", err.c_str()); return 1; }
-  std::printf("vehicles %zu peds %zu palette %zu carcols %zu cargens %zu pedgroups %zu cargroups %zu zones %zu/%zu gxt %zu\n",
-              p.vehicles.size(), p.peds.size(), p.palette.size(), p.carColours.size(), p.carGens.size(),
+  std::printf("vehicles %zu handling %zu peds %zu palette %zu carcols %zu cargens %zu pedgroups %zu cargroups %zu zones %zu/%zu gxt %zu\n",
+              p.vehicles.size(), p.handling.size(), p.peds.size(), p.palette.size(), p.carColours.size(), p.carGens.size(),
               p.pedGroups.size(), p.carGroups.size(), p.navZones.size(), p.mapZones.size(), p.text.size());
   struct { float x, y, z; } pts[] = {{2495, -1687, 14}, {-2026, 156, 29}, {2027, 1008, 11}, {1481, -1750, 15}};
   int bad = 0;
@@ -37,7 +37,7 @@ int main(int argc, char** argv) {
   }
   std::printf("cars %d, without wheels %d\n", carModels, carBad);
   if (carBad > carModels / 20) bad++;
-  if (p.vehicles.size() < 200 || p.peds.size() < 250 || p.carGens.size() < 500 || peds.empty() || cars.empty()) bad++;
+  if (p.vehicles.size() < 200 || p.handling.size() < 100 || p.peds.size() < 250 || p.carGens.size() < 500 || peds.empty() || cars.empty()) bad++;
   std::printf(bad ? "FAIL\n" : "OK\n");
   return bad ? 1 : 0;
 }
