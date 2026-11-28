@@ -1,0 +1,14 @@
+# Build output, renders and scratch dumps (renders contain the game's copyrighted art)
+build/
+*.png
+*.bgra
+.DS_Store
+# Never commit game data
+*.img
+*.txd
+*.dff
+*.ifp
+*.scm
+*.gxt
+*.col
+*.rar

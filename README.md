@@ -1,0 +1,89 @@
+# SA Native
+
+A from-scratch native macOS (Apple Silicon, Metal) engine that loads the original GTA San Andreas PC
+data files and renders the world. No Wine, no emulation, no third-party code or libraries: only clang
+and Apple's system frameworks.
+
+**Game files are not included.** You need your own copy of GTA San Andreas (PC). This repository holds only
+the engine source; no Rockstar data, art or text is committed.
+
+## Build and run
+
+    ./build.sh
+    open build/SANative.app
+
+The app looks for a `GTA San Andreas` folder next to (or above) itself. Otherwise pass
+`--data "/path/to/GTA San Andreas"`.
+
+## Frontend
+
+The game opens like the original: the title screen (`title_pc_us` from loadscs.txd), then the main menu
+with the game's menu art (fronten2/3.txd), fonts and text from american.gxt.
+
+- Main menu: Start Game (New Game; Load Game is greyed out until saving exists), Options, Quit Game
+- Esc in game opens the pause menu: Resume, Map (full radar map with the player blip, zoom with + / - or
+  the scroll wheel), Start New Game, Options, Quit Game (with the original confirmation text)
+- Options: Display Setup (brightness, draw distance, frame limiter, HUD, grass, pedestrians, parked cars)
+  and Controller Setup (key list)
+- Keyboard (arrows or W/S, Enter, Esc) and mouse (hover and click, game cursor) both work
+
+`--nomenu` skips straight into the game. `--snapshot out.png --menu main|pause|options|display|controls|map|quit|title`
+renders a menu page offscreen.
+
+## Controls
+
+| Key | On foot (default) | Flying (press F) |
+| --- | --- | --- |
+| Click | Capture mouse look | same |
+| Esc | Pause menu | same |
+| W A S D / arrows | Run, relative to camera | Fly |
+| Shift | Sprint | Fast |
+| Option | Walk | |
+| Space | Jump | Up (E also) |
+| Q / C | | Down |
+| F | Switch to flying | Land here on foot |
+| 1-5 | Grove Street, Downtown LS, San Fierro, Las Venturas, Mount Chiliad | same |
+| [ / ] | Draw distance | same |
+| , / . | Time back / forward one hour | same |
+| T | Freeze or resume the clock | same |
+| G / H | Grass on or off / HUD on or off | same |
+| P / V | Pedestrians on or off / parked cars on or off | same |
+
+## Offscreen test render
+
+    build/SANative.app/Contents/MacOS/SANative --snapshot out.png --spot 1
+    build/SANative.app/Contents/MacOS/SANative --snapshot out.png --cam X Y Z YAW PITCH --size 1600 900
+
+    build/SANative.app/Contents/MacOS/SANative --bench 900 --walk   # paced 60 Hz run, prints frame times
+    build/SANative.app/Contents/MacOS/SANative --snapshot out.png --walk --player 2465 -1673 --yaw 1.5 --hour 12.5
+
+Other flags: `--player X Y` (start on foot there), `--yaw R`, `--hour H`, `--nohud`, `--nograss`, `--nopeds`,
+`--nocars`. Close the live game window before benchmarking; it competes for the CPU and GPU.
+
+`tools/selftest.cpp` parses every map file, model and texture. `tools/phystest.cpp` drops the player at
+Grove Street and checks standing, running and jumping against the real collision data. `tools/poptest.cpp`
+checks the vehicle, ped, colour, car-generator, zone and GXT loaders, and that every car model gets its wheels.
+
+## What is implemented
+
+- IMG v2 archives (memory-mapped), gta.dat, IDE (objs, tobj, anim, txdp), text and binary IPL
+- RenderWare DFF models (geometry, prelighting, UVs, materials, bin-mesh strips)
+- RenderWare TXD textures (DXT1/3/5 used directly on the GPU, plus palette and raw formats)
+- LOD switching, draw distances, time-of-day objects (fixed at noon), water from water.dat
+- Collision from the game's COL2/COL3 data, on-foot character controller, third-person camera with wall avoidance
+- Time of day from timecyc.dat, sky with sun, moon, stars and clouds, animated water
+- CJ built from his default clothing pieces in player.img (head, vest, hands, jeans, sneakers), with IFP
+  animations (idle, walk, run, sprint, jump, fall, land) and a blob shadow
+- Pedestrians from pedgrp.dat (Families members in Ganton) that spawn on pavement and wander with walk styles
+  per ped type
+- Parked cars from the map's car generators: vehicles.ide models with wheels, carcols.dat paint, paint shading
+- Grass from the game's grass models
+- HUD in the original layout with the game's fonts and hud.txd sprites: clock, fist icon, health bar, money,
+  radar ring with player and north blips, and area names from info.zon + american.gxt
+- Three background loader threads, re-prioritised every frame by distance
+- Distance-sorted streaming, frustum culling, reverse-Z depth, fog, alpha-tested and blended materials
+
+## Not implemented yet
+
+Saving and loading, audio options, Driving and entering cars, moving traffic, ped reactions (they ignore the player), clothes shopping, combat and
+weapons, the mission script VM (main.scm), audio, menus, weather (rain, storms), shadow maps, interiors, saving.

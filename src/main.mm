@@ -1,0 +1,2860 @@
+// SA Native: a from-scratch macOS (Apple Silicon, Metal) engine that renders the GTA San Andreas world
+// directly from the original PC game data. No Wine, no emulation, no third-party libraries.
+#import <Cocoa/Cocoa.h>
+#import <ImageIO/ImageIO.h>
+#import <Metal/Metal.h>
+#import <MetalKit/MetalKit.h>
+#include <mach-o/dyld.h>
+#include <pthread/qos.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <map>
+#include <set>
+#include <sstream>
+#include <unordered_set>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "anim.hpp"
+#include "atmosphere.hpp"
+#include "player.hpp"
+#include "population.hpp"
+#include <functional>
+#include <memory>
+#include <random>
+#include "world.hpp"
+
+using Clock = std::chrono::steady_clock;
+
+// ---------------------------------------------------------------- math (column-major 4x4)
+
+struct Mat4 {
+  float m[16];
+};
+
+static Mat4 mul(const Mat4& a, const Mat4& b) {
+  Mat4 r;
+  for (int c = 0; c < 4; c++)
+    for (int rr = 0; rr < 4; rr++) {
+      float s = 0;
+      for (int k = 0; k < 4; k++) s += a.m[k * 4 + rr] * b.m[c * 4 + k];
+      r.m[c * 4 + rr] = s;
+    }
+  return r;
+}
+
+struct Camera {
+  float pos[3] = {2440, -1665, 45};
+  float yaw = 0.0f, pitch = -0.25f;
+  float fovy = 1.05f, nearZ = 0.5f, farZ = 3000.f;
+  void forward(float f[3]) const {
+    f[0] = std::cos(pitch) * std::cos(yaw);
+    f[1] = std::cos(pitch) * std::sin(yaw);
+    f[2] = std::sin(pitch);
+  }
+  void basis(float f[3], float r[3], float u[3]) const {
+    forward(f);
+    float l = std::sqrt(f[1] * f[1] + f[0] * f[0]);
+    r[0] = f[1] / l, r[1] = -f[0] / l, r[2] = 0;
+    u[0] = r[1] * f[2] - r[2] * f[1];
+    u[1] = r[2] * f[0] - r[0] * f[2];
+    u[2] = r[0] * f[1] - r[1] * f[0];
+  }
+  Mat4 view() const {
+    float f[3], r[3], u[3];
+    basis(f, r, u);
+    auto dot = [&](const float* a) { return a[0] * pos[0] + a[1] * pos[1] + a[2] * pos[2]; };
+    Mat4 v = {{r[0], u[0], -f[0], 0, r[1], u[1], -f[1], 0, r[2], u[2], -f[2], 0, -dot(r), -dot(u), dot(f), 1}};
+    return v;
+  }
+  // Reverse-Z projection: near -> depth 1, far -> depth 0.
+  Mat4 proj(float aspect) const {
+    float t = 1.0f / std::tan(fovy * 0.5f);
+    Mat4 p = {{0}};
+    p.m[0] = t / aspect;
+    p.m[5] = t;
+    p.m[10] = nearZ / (farZ - nearZ);
+    p.m[11] = -1;
+    p.m[14] = nearZ * farZ / (farZ - nearZ);
+    return p;
+  }
+};
+
+// ---------------------------------------------------------------- GPU-side structures
+
+struct FrameU {
+  Mat4 viewProj;
+  float camPos[4];
+  float fogColor[4];
+  float sunDir[4];
+  float fogRange[4];
+  float skyTop[4];
+  float skyHorizon[4];
+  float lightScale[4];
+  float waterCol[4];
+  float camFwd[4];
+  float camRight[4];
+  float camUp[4];
+};
+
+struct DrawU {
+  Mat4 model;
+  float matColor[4];
+  uint32_t flags[4];
+};
+
+struct GpuTex {
+  __strong id<MTLTexture> tex;
+  bool alpha = false;
+  int sampler = 0;
+};
+
+struct GpuSub {
+  uint32_t first = 0, count = 0;
+  __strong id<MTLTexture> tex;
+  int sampler = 0;
+  bool alphaTest = false, blend = false;
+  float color[4];
+  uint8_t role = 0;  // vehicles: 1 primary paint, 2 secondary paint
+};
+
+struct GpuModel {
+  int state = 0;  // 0 not loaded, 1 ready, 2 failed, 3 queued for a loader thread
+  uint32_t requestedFrame = 0;
+  __strong id<MTLBuffer> vb, ib;
+  std::vector<GpuSub> subs;
+  float center[3] = {0, 0, 0};
+  float radius = 0;
+  float minZ = 0;
+  float bmin[3] = {0, 0, 0}, bmax[3] = {0, 0, 0};
+  bool prelit = false;
+};
+
+struct LoadJob {
+  int defId;
+  std::string model, txd;
+  std::function<void()> fn;  // when set, the worker just runs this (character templates)
+};
+// A skinned character model split into parts (CJ is built from clothing pieces; peds have one part).
+struct CharTemplate {
+  struct Part {
+    sa::ModelData md;
+    sa::SkinData skin;
+    GpuModel gpu;
+  };
+  std::vector<std::unique_ptr<Part>> parts;
+  std::string animGroup;
+  std::atomic<int> state{0};  // 0 not requested, 3 loading, 1 ready, 2 failed
+};
+// One animated copy of a template: its own animators and skinned vertex buffers.
+struct CharInstance {
+  const CharTemplate* tpl = nullptr;
+  std::vector<sa::Animator> anims;
+  std::vector<std::array<__strong id<MTLBuffer>, 3>> vb;
+  int ring = 0;
+  float minZ = 0;
+};
+struct Ped {
+  std::string model;
+  CharInstance ch;
+  sa::Player body;
+  float yaw = 0, think = 0, stuck = 0, life = 0;
+  const sa::IfpAnim* walk = nullptr;
+};
+struct ParkedCar {
+  int id = 0;
+  float pos[3] = {0, 0, 0}, angle = 0;
+  float col[2][4];
+  bool placed = false;
+};
+
+struct LoadDone {
+  int defId;
+  GpuModel model;
+  std::vector<id<MTLTexture>> mips;
+};
+
+struct TxdCache {
+  bool loaded = false;
+  std::unordered_map<std::string, GpuTex> tex;
+};
+
+static const char* kShaderSource =
+#include "shaders.metal.inc"
+    ;
+
+// ---------------------------------------------------------------- renderer
+
+class Renderer {
+ public:
+  id<MTLDevice> device;
+  id<MTLCommandQueue> queue;
+  id<MTLRenderPipelineState> opaquePso, blendPso, waterPso, shadowPso, skyPso;
+  id<MTLDepthStencilState> depthWrite, depthRead, depthOff;
+  id<MTLSamplerState> samplers[9];
+  id<MTLTexture> white;
+  id<MTLBuffer> waterVB, waterIB;
+  uint32_t waterIndexCount = 0;
+  bool bcSupported = false;
+
+  sa::World world;
+  sa::Atmosphere atmosphere;
+  sa::Atmos atmos;
+  float clockHours = 12.0f;  // game clock, 1 game minute per real second
+  bool clockRunning = true;
+  double timeSeconds = 0;
+  sa::CollisionWorld collision;
+  sa::Player player;
+  sa::IfpLibrary ifp;
+  CharTemplate playerTpl;  // CJ (clothing pieces from player.img), or the fam1 ped as a fallback
+  CharInstance playerChar;
+  bool playerIsCJ = false;
+  std::vector<float> boneMats;
+  std::vector<sa::Vertex> skinned;
+  sa::ImgArchive playerImg;
+  // Living world.
+  sa::Population pop;
+  std::unordered_map<std::string, std::unique_ptr<CharTemplate>> pedTpl;
+  std::vector<std::unique_ptr<Ped>> peds;
+  uint8_t pedSurf[256] = {0};
+  float pedSpawnTimer = 0, carScanTimer = 0;
+  bool populateNow = false;
+  bool pedsOn = true, carsOn = true;
+  std::mt19937 rng{12345};
+  std::unordered_map<std::string, sa::VehicleOpts> vehOpts;  // by model name; read-only after init
+  std::unordered_map<int, ParkedCar> parked;               // by car generator index
+  struct Stats {
+    float health = 100, armour = 0;
+    int money = 0, wanted = 0;
+  } stats;
+  std::string zoneLabel, zoneText;
+  float zoneTimer = 0;
+  // Frontend (title screen, main menu, pause menu).
+  enum class Page { Title, Main, Pause, StartGame, Options, Display, Controls, Map, ConfirmQuit, ConfirmNew };
+  bool inMenu = false, gameStarted = false, wantQuit = false, wantCapture = false;
+  Page page = Page::Title;
+  std::vector<Page> pageStack;
+  int sel = 0;
+  float menuTime = 0, pageTime = 0, brightness = 1.0f;
+  float mouseX = -1, mouseY = -1;  // pixels, top-left origin; -1 when unknown
+  bool frameLimit = true;
+  float mapZoom = 1.0f, mapPan[2] = {0, 0};
+  std::unordered_map<std::string, __strong id<MTLTexture>> feTex;  // fronten*.txd, loadscs.txd art
+  struct MenuRect {
+    float y0, y1;
+  };
+  std::vector<MenuRect> itemRects;  // last drawn item rows, for the mouse
+  float airTime = 0, landTimer = 0;
+  bool wasGrounded = true;
+  bool walkMode = true;
+
+  // Grass tufts scattered on grass-type ground around the player.
+  struct Tuft {
+    float x, y, z, rot, scale;
+    uint8_t variant;
+    bool valid;
+  };
+  std::unordered_map<int64_t, Tuft> tufts;
+  std::vector<sa::ModelData> grassModels;
+  uint8_t grassSurf[256] = {0};
+  __strong id<MTLTexture> grassTex;
+  int grassSampler = 0;
+  __strong id<MTLBuffer> grassVB[3], grassIB[3];
+  size_t grassVCap = 0, grassICap = 0;
+  uint32_t grassIndexCount = 0;
+  int grassRing = 0;
+  uint32_t grassFrame = 0;
+  std::vector<sa::Vertex> grassVerts;
+  std::vector<uint32_t> grassIdx;
+  bool grassOn = true;
+  double stepProf[3] = {0};  // player, cars+zone, peds
+  double prof[8] = {0};  // ms per stage of the last frame: step, cull, pump, mips, grass, draw, hud, total encode
+  std::vector<uint8_t> radarPx;  // CPU copy of the radar atlas (BGRA, 1536 x 1536) for ground classification
+
+  // HUD.
+  struct HV {
+    float x, y, u, v, r, g, b, a;
+  };
+  id<MTLRenderPipelineState> hudTextPso, hudSolidPso, hudMapPso, hudImgPso;
+  __strong id<MTLTexture> fontTex[2], radarTex;  // fonts.txd: font1 (subtitles + pricedown), font2 (gothic + menu)
+  std::unordered_map<std::string, __strong id<MTLTexture>> hudTex;  // hud.txd
+  float fontProp[2][208];  // fonts.dat proportional widths: [0] gothic/menu (font2), [1] subtitles/pricedown (font1)
+  bool hudOn = true;
+  Camera cam;
+  std::unordered_map<int, GpuModel> models;
+  std::unordered_map<std::string, TxdCache> txds;  // guarded by txdMutex
+  std::mutex txdMutex;
+  std::vector<id<MTLTexture>> needMips;
+  uint32_t frameNo = 0;
+  float drawScale = 1.0f;
+
+  // Background streaming.
+  std::vector<std::thread> workers;
+  std::mutex jobMutex, doneMutex;
+  std::condition_variable jobCv;
+  std::deque<LoadJob> jobs;
+  std::vector<LoadDone> done;
+  std::atomic<int> inFlight{0};
+  std::atomic<bool> quitting{false};
+  bool async = false;
+
+  // stats
+  int lastDraws = 0, lastVisible = 0, lastPending = 0, loadedModels = 0;
+
+  bool init(id<MTLDevice> dev, MTLPixelFormat colorFmt, const std::string& dataDir, std::string& err) {
+    device = dev;
+    queue = [device newCommandQueue];
+    bcSupported = [device supportsBCTextureCompression];
+    NSError* e = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:@(kShaderSource) options:nil error:&e];
+    if (!lib) {
+      err = std::string("shader compile failed: ") + e.localizedDescription.UTF8String;
+      return false;
+    }
+    MTLVertexDescriptor* vd = [MTLVertexDescriptor vertexDescriptor];
+    vd.attributes[0].format = MTLVertexFormatFloat3;
+    vd.attributes[0].offset = 0;
+    vd.attributes[1].format = MTLVertexFormatFloat3;
+    vd.attributes[1].offset = 12;
+    vd.attributes[2].format = MTLVertexFormatFloat2;
+    vd.attributes[2].offset = 24;
+    vd.attributes[3].format = MTLVertexFormatUChar4Normalized;
+    vd.attributes[3].offset = 32;
+    for (int i = 0; i < 4; i++) vd.attributes[i].bufferIndex = 0;
+    vd.layouts[0].stride = sizeof(sa::Vertex);
+
+    MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [lib newFunctionWithName:@"vmain"];
+    pd.fragmentFunction = [lib newFunctionWithName:@"fmain"];
+    pd.vertexDescriptor = vd;
+    pd.colorAttachments[0].pixelFormat = colorFmt;
+    pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    opaquePso = [device newRenderPipelineStateWithDescriptor:pd error:&e];
+    pd.colorAttachments[0].blendingEnabled = YES;
+    pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+    pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+    pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    blendPso = [device newRenderPipelineStateWithDescriptor:pd error:&e];
+    pd.fragmentFunction = [lib newFunctionWithName:@"fwater"];
+    waterPso = [device newRenderPipelineStateWithDescriptor:pd error:&e];
+    pd.fragmentFunction = [lib newFunctionWithName:@"fshadow"];
+    shadowPso = [device newRenderPipelineStateWithDescriptor:pd error:&e];
+    MTLRenderPipelineDescriptor* sd = [MTLRenderPipelineDescriptor new];
+    sd.vertexFunction = [lib newFunctionWithName:@"vsky"];
+    sd.fragmentFunction = [lib newFunctionWithName:@"fsky"];
+    sd.colorAttachments[0].pixelFormat = colorFmt;
+    sd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    skyPso = [device newRenderPipelineStateWithDescriptor:sd error:&e];
+    {
+      MTLRenderPipelineDescriptor* hd = [MTLRenderPipelineDescriptor new];
+      hd.vertexFunction = [lib newFunctionWithName:@"vhud"];
+      hd.colorAttachments[0].pixelFormat = colorFmt;
+      hd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+      hd.colorAttachments[0].blendingEnabled = YES;
+      hd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+      hd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+      hd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+      hd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+      hd.fragmentFunction = [lib newFunctionWithName:@"fhud"];
+      hudTextPso = [device newRenderPipelineStateWithDescriptor:hd error:&e];
+      hd.fragmentFunction = [lib newFunctionWithName:@"fplain"];
+      hudSolidPso = [device newRenderPipelineStateWithDescriptor:hd error:&e];
+      hd.fragmentFunction = [lib newFunctionWithName:@"fmap"];
+      hudMapPso = [device newRenderPipelineStateWithDescriptor:hd error:&e];
+      hd.fragmentFunction = [lib newFunctionWithName:@"fhudimg"];
+      hudImgPso = [device newRenderPipelineStateWithDescriptor:hd error:&e];
+    }
+    if (!opaquePso || !blendPso || !waterPso || !shadowPso || !skyPso || !hudTextPso || !hudSolidPso || !hudMapPso || !hudImgPso) {
+      err = "pipeline creation failed";
+      return false;
+    }
+
+    MTLDepthStencilDescriptor* dd = [MTLDepthStencilDescriptor new];
+    dd.depthCompareFunction = MTLCompareFunctionGreater;  // reverse-Z
+    dd.depthWriteEnabled = YES;
+    depthWrite = [device newDepthStencilStateWithDescriptor:dd];
+    dd.depthWriteEnabled = NO;
+    depthRead = [device newDepthStencilStateWithDescriptor:dd];
+    dd.depthCompareFunction = MTLCompareFunctionAlways;
+    depthOff = [device newDepthStencilStateWithDescriptor:dd];
+
+    MTLSamplerAddressMode modes[3] = {MTLSamplerAddressModeRepeat, MTLSamplerAddressModeMirrorRepeat,
+                                      MTLSamplerAddressModeClampToEdge};
+    for (int u = 0; u < 3; u++)
+      for (int v = 0; v < 3; v++) {
+        MTLSamplerDescriptor* s = [MTLSamplerDescriptor new];
+        s.minFilter = s.magFilter = MTLSamplerMinMagFilterLinear;
+        s.mipFilter = MTLSamplerMipFilterLinear;
+        s.maxAnisotropy = 8;
+        s.sAddressMode = modes[u];
+        s.tAddressMode = modes[v];
+        samplers[u * 3 + v] = [device newSamplerStateWithDescriptor:s];
+      }
+    MTLTextureDescriptor* wd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:1
+                                                                                 height:1
+                                                                              mipmapped:NO];
+    white = [device newTextureWithDescriptor:wd];
+    uint32_t px = 0xFFFFFFFF;
+    [white replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&px bytesPerRow:4];
+
+    if (!world.load(dataDir, err)) return false;
+    buildWater();
+    collision.build(world);
+    if (!atmosphere.load(sa::resolvePath(dataDir, "data/timecyc.dat"))) std::fprintf(stderr, "warning: timecyc.dat\n");
+    initPopulation(dataDir);
+    initGrass(dataDir);
+    initCharacter(dataDir);
+    initHud(dataDir);
+    return true;
+  }
+
+  id<MTLTexture> makeTexture(const sa::TextureData& t) {
+    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                 width:t.widths[0]
+                                                                                height:t.heights[0]
+                                                                             mipmapped:YES];
+    d.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> tex = [device newTextureWithDescriptor:d];
+    [tex replaceRegion:MTLRegionMake2D(0, 0, t.widths[0], t.heights[0])
+           mipmapLevel:0
+             withBytes:t.levels[0].data()
+           bytesPerRow:t.widths[0] * 4];
+    needMips.push_back(tex);
+    return tex;
+  }
+
+  void initGrass(const std::string& dataDir) {
+    std::string text;
+    if (sa::readFile(sa::resolvePath(dataDir, "data/surfinfo.dat"), text)) {
+      std::stringstream ss(text);
+      std::string line;
+      int id = 0;
+      while (std::getline(ss, line)) {
+        line = sa::trim(line);
+        if (line.empty() || line[0] == ';' || line[0] == '#') continue;
+        auto f = sa::splitFields(line);
+        if (id < 256 && !f.empty() &&
+            (f[0].rfind("GRASS", 0) == 0 || f[0].rfind("GOLFGRASS", 0) == 0 || f[0].rfind("P_GRASS", 0) == 0))
+          grassSurf[id] = 1;
+        if (id < 256 && !f.empty() &&
+            (f[0].rfind("PAVEMENT", 0) == 0 || f[0].rfind("P_PAVE", 0) == 0))
+          pedSurf[id] = 1;
+        id++;
+      }
+    }
+    for (const char* n : {"grass0_1", "grass1_1", "grass2_1", "grass3_1"}) {
+      std::string d;
+      sa::ModelData m;
+      if (!sa::readFile(sa::resolvePath(dataDir, std::string("models/grass/") + n + ".dff"), d)) continue;
+      if (!sa::parseDff({(const uint8_t*)d.data(), d.size()}, m)) continue;
+      for (auto& v : m.verts) v.nx = 0, v.ny = 0, v.nz = 1;  // light like the ground
+      grassModels.push_back(std::move(m));
+    }
+    std::string td;
+    std::vector<sa::TextureData> list;
+    if (sa::readFile(sa::resolvePath(dataDir, "models/grass/plant1.txd"), td))
+      sa::parseTxd({(const uint8_t*)td.data(), td.size()}, list, false);
+    for (auto& t : list)
+      if (t.name == "gras07si") {
+        grassTex = makeTexture(t);
+        grassSampler = samplerIndex(t.addrU, t.addrV);
+      }
+    if (!grassTex || grassModels.empty()) grassModels.clear();
+  }
+
+  // True when the radar map shows green (park or lawn) at this world position.
+  bool radarGreen(float x, float y) const {
+    if (radarPx.empty()) return true;
+    int px = (int)((x + 3000.f) / 6000.f * 1536.f), py = (int)((3000.f - y) / 6000.f * 1536.f);
+    if (px < 2 || py < 2 || px >= 1534 || py >= 1534) return false;
+    // The centre pixel and all four neighbours must be green, so lawn edges blurred into roads are rejected.
+    static const int off[5][2] = {{0, 0}, {2, 0}, {-2, 0}, {0, 2}, {0, -2}};
+    for (auto& o : off) {
+      const uint8_t* c = &radarPx[((size_t)(py + o[1]) * 1536 + (px + o[0])) * 4];  // B G R A
+      int b = c[0], g = c[1], r = c[2];
+      if (!(g > r + 12 && g > b + 12)) return false;
+    }
+    return true;
+  }
+  static uint64_t hash64(uint64_t x) {
+    x ^= x >> 33, x *= 0xff51afd7ed558ccdULL, x ^= x >> 33, x *= 0xc4ceb9fe1a85ec53ULL, x ^= x >> 33;
+    return x;
+  }
+
+  void updateGrass(int budget) {
+    if (!walkMode || !grassOn || grassModels.empty()) return;
+    const float cell = 1.15f, R = 30.f;
+    sa::V3 c = player.pos;
+    int cx = (int)std::floor(c.x / cell), cy = (int)std::floor(c.y / cell), rr = (int)(R / cell) + 1;
+    int rays = 0;
+    for (int ring = 0; ring <= rr && rays < budget; ring++)
+      for (int dx = -ring; dx <= ring && rays < budget; dx++)
+        for (int dy = -ring; dy <= ring && rays < budget; dy++) {
+          if (std::max(std::abs(dx), std::abs(dy)) != ring) continue;
+          int ix = cx + dx, iy = cy + dy;
+          int64_t key = ((int64_t)ix << 32) ^ (uint32_t)iy;
+          if (tufts.count(key)) continue;
+          uint64_t h = hash64((uint64_t)key);
+          auto fr = [&](int sh) { return ((h >> sh) & 0xFFFF) / 65535.0f; };
+          Tuft t{(ix + fr(0)) * cell, (iy + fr(16)) * cell, 0, fr(32) * 6.2831853f, 0.28f + 0.30f * fr(48),
+                 (uint8_t)(h % grassModels.size()), false};
+          if (fr(24) < 0.75f) {
+            rays++;
+            sa::Hit hit = collision.raycast({t.x, t.y, c.z + 4.f}, {t.x, t.y, c.z - 8.f});
+            // Real grass surfaces always qualify. Flat "default" ground (most lawns are tagged this way in the
+            // collision data) qualifies too, at reduced density; roads and pavement have their own ids.
+            bool ok = hit.hit && ((hit.normal.z > 0.75f && grassSurf[hit.material]) ||
+                                  (hit.material == 0 && hit.normal.z > 0.92f && fr(40) < 0.8f && radarGreen(t.x, t.y)));
+            if (ok) {
+              t.z = c.z + 4.f - hit.t * 12.f;
+              t.valid = true;
+            }
+          }
+          tufts[key] = t;
+        }
+    if (++grassFrame % 120 == 0)
+      for (auto it = tufts.begin(); it != tufts.end();) {
+        float dx = it->second.x - c.x, dy = it->second.y - c.y;
+        if (dx * dx + dy * dy > (R + 30) * (R + 30)) it = tufts.erase(it);
+        else ++it;
+      }
+  }
+
+  void buildGrass() {
+    grassVerts.clear();
+    grassIdx.clear();
+    grassIndexCount = 0;
+    if (!walkMode || !grassOn || grassModels.empty()) return;
+    const float R = 30.f;
+    sa::V3 c = player.pos;
+    for (auto& kv : tufts) {
+      const Tuft& t = kv.second;
+      if (!t.valid) continue;
+      float dx = t.x - c.x, dy = t.y - c.y, d = std::sqrt(dx * dx + dy * dy);
+      if (d > R) continue;
+      float sc = t.scale * std::clamp((R - d) / 10.f, 0.f, 1.f);
+      if (sc < 0.05f) continue;
+      const sa::ModelData& m = grassModels[t.variant];
+      if (grassVerts.size() + m.verts.size() > 90000) break;
+      float cs = std::cos(t.rot), sn = std::sin(t.rot);
+      uint32_t base = (uint32_t)grassVerts.size();
+      // Per-tuft shade so the lawn is not one flat green (vertex colour is used as the light in prelit mode).
+      uint64_t hs = hash64((uint64_t)kv.first ^ 0x9e3779b97f4a7c15ULL);
+      float shade = 0.50f + 0.45f * ((hs & 0xFFFF) / 65535.f), warm = ((hs >> 16) & 0xFFFF) / 65535.f;
+      uint8_t cr = (uint8_t)(255 * shade * (0.80f + 0.20f * warm)), cg = (uint8_t)(255 * shade),
+              cb = (uint8_t)(255 * shade * 0.65f);
+      for (auto& v : m.verts) {
+        sa::Vertex o = v;
+        o.r = cr, o.g = cg, o.b = cb, o.a = 255;
+        float x = v.px * sc, y = v.py * sc;
+        o.px = t.x + cs * x - sn * y;
+        o.py = t.y + sn * x + cs * y;
+        o.pz = t.z + v.pz * sc * 0.85f - 0.03f;
+        grassVerts.push_back(o);
+      }
+      for (uint32_t i : m.indices) grassIdx.push_back(base + i);
+    }
+    grassIndexCount = (uint32_t)grassIdx.size();
+    if (!grassIndexCount) return;
+    grassRing = (grassRing + 1) % 3;
+    size_t vb = grassVerts.size() * sizeof(sa::Vertex), ib = grassIdx.size() * 4;
+    if (!grassVB[grassRing] || grassVB[grassRing].length < vb)
+      grassVB[grassRing] = [device newBufferWithLength:std::max<size_t>(vb * 2, 1 << 20) options:0];
+    if (!grassIB[grassRing] || grassIB[grassRing].length < ib)
+      grassIB[grassRing] = [device newBufferWithLength:std::max<size_t>(ib * 2, 1 << 20) options:0];
+    std::memcpy([grassVB[grassRing] contents], grassVerts.data(), vb);
+    std::memcpy([grassIB[grassRing] contents], grassIdx.data(), ib);
+  }
+
+  void initHud(const std::string& dataDir) {
+    // The game's own fonts and HUD sprites.
+    auto loadLooseTxd = [&](const char* rel, std::vector<sa::TextureData>& list) {
+      std::string d;
+      if (sa::readFile(sa::resolvePath(dataDir, rel), d)) sa::parseTxd({(const uint8_t*)d.data(), d.size()}, list, false);
+    };
+    std::vector<sa::TextureData> list;
+    loadLooseTxd("models/fonts.txd", list);
+    for (auto& t : list) {
+      if (t.name == "font1") fontTex[1] = makeTexture(t);
+      if (t.name == "font2") fontTex[0] = makeTexture(t);
+    }
+    list.clear();
+    loadLooseTxd("models/hud.txd", list);
+    for (auto& t : list) hudTex[t.name] = makeTexture(t);
+    for (auto& f : fontProp)
+      for (float& v : f) v = 27;
+    std::string fd;
+    if (sa::readFile(sa::resolvePath(dataDir, "data/fonts.dat"), fd)) {
+      std::stringstream ss(fd);
+      std::string line;
+      int font = -1, idx = 0;
+      bool inProp = false, wantId = false;
+      while (std::getline(ss, line)) {
+        size_t h = line.find('#');
+        if (h != std::string::npos) line = line.substr(0, h);
+        line = sa::trim(line);
+        if (line.empty()) continue;
+        if (line[0] == '[') {
+          wantId = line == "[FONT_ID]";
+          inProp = line == "[PROP]";
+          idx = 0;
+          continue;
+        }
+        if (wantId) {
+          font = std::atoi(line.c_str());
+          wantId = false;
+          continue;
+        }
+        if (inProp && font >= 0 && font < 2)
+          for (auto& v : sa::splitFields(line))
+            if (idx < 208) fontProp[font][idx++] = (float)std::atof(v.c_str());
+      }
+    }
+    if (!fontTex[0] || !fontTex[1] || hudTex.empty()) std::fprintf(stderr, "warning: fonts.txd / hud.txd missing\n");
+    for (const char* f : {"models/fronten2.txd", "models/fronten3.txd", "models/fronten_pc.txd"}) {
+      list.clear();
+      loadLooseTxd(f, list);
+      for (auto& t : list) feTex[t.name] = makeTexture(t);
+    }
+    list.clear();
+    loadLooseTxd("models/txd/loadscs.txd", list);
+    for (auto& t : list)
+      if (t.name == "title_pc_us") feTex[t.name] = makeTexture(t);
+    // Radar atlas: radar00..radar143, 12 x 12 tiles of 128 px, row 0 at the north edge.
+    MTLTextureDescriptor* rd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:1536
+                                                                                 height:1536
+                                                                              mipmapped:YES];
+    radarTex = [device newTextureWithDescriptor:rd];
+    radarPx.assign((size_t)1536 * 1536 * 4, 0);
+    int loaded = 0;
+    for (int i = 0; i < 144; i++) {
+      char name[32];
+      std::snprintf(name, sizeof name, "radar%02d.txd", i);
+      sa::Span s;
+      std::vector<sa::TextureData> list;
+      if (!world.img.find(name, s) || !sa::parseTxd(s, list, false) || list.empty()) continue;
+      const sa::TextureData& t = list[0];
+      if (t.widths[0] != 128 || t.heights[0] != 128) continue;
+      [radarTex replaceRegion:MTLRegionMake2D((i % 12) * 128, (i / 12) * 128, 128, 128)
+                  mipmapLevel:0
+                    withBytes:t.levels[0].data()
+                  bytesPerRow:128 * 4];
+      for (int row = 0; row < 128; row++)
+        std::memcpy(&radarPx[((size_t)((i / 12) * 128 + row) * 1536 + (i % 12) * 128) * 4], &t.levels[0][(size_t)row * 128 * 4],
+                    128 * 4);
+      loaded++;
+    }
+    needMips.push_back(radarTex);
+    if (loaded < 100) std::fprintf(stderr, "warning: only %d radar tiles loaded\n", loaded);
+  }
+
+  // HUD laid out like the original: the game works in a 640 x 448 space anchored to the screen edges.
+  void drawHud(id<MTLRenderCommandEncoder> enc, float W, float H) {
+    const float S = H / 448.f;                      // HUD units to pixels
+    auto RX = [&](float u) { return W - u * S; };   // distance from the right edge
+    auto nx = [&](float px) { return px / W * 2 - 1; };
+    auto ny = [&](float py) { return 1 - py / H * 2; };
+    auto quad = [&](std::vector<HV>& o, float x0, float y0, float x1, float y1, float u0, float v0, float u1,
+                    float v1, const float* c) {
+      HV a{nx(x0), ny(y0), u0, v0, c[0], c[1], c[2], c[3]}, b{nx(x1), ny(y0), u1, v0, c[0], c[1], c[2], c[3]},
+          cc{nx(x1), ny(y1), u1, v1, c[0], c[1], c[2], c[3]}, d{nx(x0), ny(y1), u0, v1, c[0], c[1], c[2], c[3]};
+      o.insert(o.end(), {a, b, cc, a, cc, d});
+    };
+    auto draw = [&](id<MTLRenderPipelineState> pso, std::vector<HV>& v, id<MTLTexture> tex) {
+      if (v.empty() || (pso != hudSolidPso && !tex)) return;
+      id<MTLBuffer> b = [device newBufferWithBytes:v.data() length:v.size() * sizeof(HV) options:0];
+      [enc setRenderPipelineState:pso];
+      [enc setVertexBuffer:b offset:0 atIndex:0];
+      if (tex) {
+        [enc setFragmentTexture:tex atIndex:0];
+        [enc setFragmentSamplerState:samplers[8] atIndex:0];
+      }
+      [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:v.size()];
+      v.clear();
+    };
+    // Game font text. style 0 gothic (font2 top), 1 pricedown (font1 bottom), 2 menu (font2 bottom).
+    // Glyph cells are 32 x 40 texels; a glyph is 32*sx wide and 20*sy tall in HUD units.
+    auto glyph = [&](int style, unsigned char ch) -> int {
+      if (style == 0) return ch >= 32 && ch < 32 + 144 ? ch - 32 : 0;
+      if (ch >= '0' && ch <= '9') return 144 + (ch - '0');
+      if (ch == ':') return 154;
+      if (ch >= 'a' && ch <= 'z') ch = (unsigned char)(ch - 32);
+      if (ch >= 'A' && ch <= 'Z') return 155 + (ch - 'A');
+      if (ch == '$' && style == 1) return 93;
+      return ch >= 32 ? ch - 32 : 0;
+    };
+    auto propOf = [&](int style, int g) { return fontProp[style == 1 ? 1 : 0][std::clamp(g, 0, 207)]; };
+    auto textWidth = [&](int style, const std::string& str, float sx) {
+      float w = 0;
+      for (unsigned char ch : str) w += (ch == ' ' ? 10.f : propOf(style, glyph(style, ch))) * sx;
+      return w * S;
+    };
+    std::vector<HV> txt[2];
+    auto addText = [&](int style, const std::string& str, float x, float y, float sx, float sy, const float* c) {
+      std::vector<HV>& o = txt[style == 1 ? 1 : 0];
+      for (unsigned char ch : str) {
+        if (ch == ' ') {
+          x += 10.f * sx * S;
+          continue;
+        }
+        int g = glyph(style, ch);
+        float u0 = (g % 16) * 32.f / 512.f, v0 = (g / 16) * 40.f / 512.f;
+        quad(o, x, y, x + 32.f * sx * S, y + 20.f * sy * S, u0, v0, u0 + 32.f / 512.f, v0 + 40.f / 512.f, c);
+        x += propOf(style, g) * sx * S;
+      }
+    };
+    // Black outline the way the game draws it: the string offset in eight directions underneath.
+    auto outlined = [&](int style, const std::string& str, float x, float y, float sx, float sy, const float* c,
+                        float outline) {
+      const float black[4] = {0, 0, 0, c[3]};
+      float o = outline * S;
+      for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++)
+          if (dx || dy) addText(style, str, x + dx * o, y + dy * o, sx, sy, black);
+      addText(style, str, x, y, sx, sy, c);
+    };
+    [enc setDepthStencilState:depthOff];
+    [enc setCullMode:MTLCullModeNone];
+    std::vector<HV> solid, img;
+    // ---- radar, bottom-left ----
+    float rad = 41.f * S;
+    float cx = 40.f * S + rad + 4.f * S, cy = H - 104.f * S + rad - 4.f * S;
+    float fwd[2] = {std::cos(cam.yaw), std::sin(cam.yaw)};
+    struct MapU {
+      float c[4], d[4];
+    } mu;
+    sa::V3 centre = walkMode ? player.pos : sa::V3{cam.pos[0], cam.pos[1], cam.pos[2]};
+    mu.c[0] = centre.x, mu.c[1] = centre.y, mu.c[2] = 180.f, mu.c[3] = 0;
+    mu.d[0] = fwd[0], mu.d[1] = fwd[1], mu.d[2] = fwd[1], mu.d[3] = -fwd[0];
+    {
+      std::vector<HV> m;
+      const float white[4] = {1, 1, 1, 1};
+      quad(m, cx - rad, cy - rad, cx + rad, cy + rad, 0, 0, 1, 1, white);
+      id<MTLBuffer> b = [device newBufferWithBytes:m.data() length:m.size() * sizeof(HV) options:0];
+      [enc setRenderPipelineState:hudMapPso];
+      [enc setVertexBuffer:b offset:0 atIndex:0];
+      [enc setFragmentBytes:&mu length:sizeof mu atIndex:1];
+      [enc setFragmentTexture:radarTex atIndex:0];
+      [enc setFragmentSamplerState:samplers[8] atIndex:0];
+      [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    }
+    const float white[4] = {1, 1, 1, 1};
+    // Ring: radardisc is the top-left quarter, mirrored into the other three.
+    if (id<MTLTexture> disc = hudTex["radardisc"]) {
+      float R = rad * 1.09f;
+      quad(img, cx - R, cy - R, cx, cy, 0, 0, 1, 1, white);
+      quad(img, cx, cy - R, cx + R, cy, 1, 0, 0, 1, white);
+      quad(img, cx - R, cy, cx, cy + R, 0, 1, 1, 0, white);
+      quad(img, cx, cy, cx + R, cy + R, 1, 1, 0, 0, white);
+      draw(hudImgPso, img, disc);
+    }
+    // Player blip, rotated by the body's heading relative to the camera (the map turns with the camera).
+    if (id<MTLTexture> ctr = hudTex["radar_centre"]) {
+      float rel = walkMode ? (player.heading - cam.yaw) : 0.f;
+      float c = std::cos(-rel), s = std::sin(-rel), h = 7.f * S;
+      float corners[4][2] = {{-h, -h}, {h, -h}, {h, h}, {-h, h}}, uv[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+      HV v[4];
+      for (int i = 0; i < 4; i++) {
+        float x = corners[i][0] * c - corners[i][1] * s, y = corners[i][0] * s + corners[i][1] * c;
+        v[i] = HV{nx(cx + x), ny(cy + y), uv[i][0], uv[i][1], 1, 1, 1, 1};
+      }
+      img.insert(img.end(), {v[0], v[1], v[2], v[0], v[2], v[3]});
+      draw(hudImgPso, img, ctr);
+    }
+    // North blip on the rim.
+    if (id<MTLTexture> north = hudTex["radar_north"]) {
+      float ndx = -fwd[0], ndy = fwd[1];
+      float bx = cx + ndx * rad, by = cy - ndy * rad, h = 6.f * S;
+      quad(img, bx - h, by - h, bx + h, by + h, 0, 0, 1, 1, white);
+      draw(hudImgPso, img, north);
+    }
+    // ---- top-right block: weapon icon, clock, health, money, wanted stars ----
+    if (id<MTLTexture> fist = hudTex["fist"]) {
+      quad(img, RX(32.f + 109.f + 62.f), 20.f * S, RX(32.f + 109.f + 4.f), 78.f * S, 0, 0, 1, 1, white);
+      draw(hudImgPso, img, fist);
+    }
+    char buf[64];
+    int hh = (int)clockHours, mmn = (int)((clockHours - std::floor(clockHours)) * 60);
+    std::snprintf(buf, sizeof buf, "%02d:%02d", hh, mmn);
+    const float clockCol[4] = {0.88f, 0.88f, 0.88f, 1};
+    outlined(1, buf, RX(32.f) - textWidth(1, buf, 0.55f), 22.f * S, 0.55f, 1.1f, clockCol, 1.0f);
+    auto bar = [&](float rightU, float topU, float widthU, float value, const float* fill, const float* back) {
+      float x0 = RX(rightU + widthU), x1 = RX(rightU), y0 = topU * S, y1 = (topU + 9.f) * S, b = 1.5f * S;
+      const float black[4] = {0, 0, 0, 1};
+      quad(solid, x0 - b, y0 - b, x1 + b, y1 + b, 0, 0, 0, 0, black);
+      quad(solid, x0, y0, x1, y1, 0, 0, 0, 0, back);
+      quad(solid, x0, y0, x0 + (x1 - x0) * std::clamp(value, 0.f, 1.f), y1, 0, 0, 0, 0, fill);
+    };
+    if (stats.armour > 0) {
+      const float af[4] = {0.88f, 0.88f, 0.88f, 1}, ab[4] = {0.35f, 0.35f, 0.35f, 1};
+      bar(32.f, 48.f, 62.f, stats.armour / 100.f, af, ab);
+    }
+    const float hf[4] = {0.706f, 0.098f, 0.114f, 1}, hb[4] = {0.27f, 0.04f, 0.05f, 1};
+    bar(32.f, 77.f, 109.f, stats.health / 100.f, hf, hb);
+    draw(hudSolidPso, solid, nil);
+    std::snprintf(buf, sizeof buf, "$%08d", std::max(0, stats.money));
+    const float moneyCol[4] = {0.212f, 0.408f, 0.173f, 1};
+    outlined(1, buf, RX(32.f) - textWidth(1, buf, 0.55f), 89.f * S, 0.55f, 1.1f, moneyCol, 1.0f);
+    if (stats.wanted > 0) {
+      std::string stars(std::min(stats.wanted, 6), ']');
+      const float gold[4] = {0.565f, 0.384f, 0.063f, 1};
+      outlined(0, stars, RX(32.f) - textWidth(0, stars, 0.6f), 114.f * S, 0.6f, 1.2f, gold, 1.f);
+    }
+    // ---- area name, bottom-right, fading out ----
+    if (zoneTimer > 0 && !zoneText.empty()) {
+      float a = std::min(1.f, std::min(zoneTimer, 4.5f - zoneTimer) * 2.f);
+      const float zc[4] = {0.86f, 0.86f, 0.86f, a};
+      outlined(0, zoneText, RX(32.f) - textWidth(0, zoneText, 1.2f), H - 70.f * S, 1.2f, 1.9f, zc, 1.5f);
+    }
+    draw(hudTextPso, txt[0], fontTex[0]);
+    draw(hudTextPso, txt[1], fontTex[1]);
+  }
+  // ---- frontend: title screen, main and pause menus (text from american.gxt) ----
+  std::string gxt(const char* key, const char* fallback) {
+    std::string t = pop.text.get(key);
+    return t.empty() ? fallback : t;
+  }
+  struct Item {
+    std::string label, value;
+    bool enabled = true;
+    int slider = -1;  // 0..10 when the item is a slider
+  };
+  std::vector<Item> menuItems() {
+    auto onoff = [&](bool v) { return v ? gxt("FEM_ON", "ON") : gxt("FEM_OFF", "OFF"); };
+    std::vector<Item> it;
+    switch (page) {
+      case Page::Main:
+        it = {{gxt("FEP_STG", "Start Game")}, {gxt("FEP_OPT", "Options")}, {gxt("FEP_QUI", "Quit Game")}};
+        break;
+      case Page::Pause:
+        it = {{gxt("FEP_RES", "Resume")}, {gxt("FEH_MAP", "Map")}, {gxt("FEH_SGA", "Start New Game")},
+              {gxt("FEP_OPT", "Options")}, {gxt("FEP_QUI", "Quit Game")}};
+        break;
+      case Page::StartGame:
+        it = {{gxt("FES_NGA", "New Game")}, {gxt("FES_LOA", "Load Game"), "", false}, {gxt("FEDS_TB", "Back")}};
+        break;
+      case Page::Options:
+        it = {{gxt("FEO_DIS", "Display Setup")}, {gxt("FEO_CON", "Controller Setup")}, {gxt("FEDS_TB", "Back")}};
+        break;
+      case Page::Display: {
+        Item b{gxt("FED_BRI", "Brightness")};
+        b.slider = (int)std::lround((brightness - 0.5f) / 1.0f * 10);
+        Item d{gxt("FEM_LOD", "Draw Distance")};
+        d.slider = (int)std::lround((drawScale - 0.4f) / 2.6f * 10);
+        it = {b,
+              d,
+              {gxt("FEM_FRM", "Frame Limiter"), onoff(frameLimit)},
+              {gxt("FED_HUD", "HUD Mode"), onoff(hudOn)},
+              {"GRASS", onoff(grassOn)},
+              {"PEDESTRIANS", onoff(pedsOn)},
+              {"PARKED CARS", onoff(carsOn)},
+              {gxt("FEDS_TB", "Back")}};
+        break;
+      }
+      case Page::Controls:
+        it = {{"W A S D", "MOVE", false},      {"MOUSE", "LOOK", false},          {"SHIFT", "SPRINT", false},
+              {"OPTION", "WALK", false},       {"SPACE", "JUMP", false},          {"F", "FLY / ON FOOT", false},
+              {"1 - 5", "TELEPORT", false},    {", .", "TIME OF DAY", false},     {"ESC", "PAUSE MENU", false},
+              {gxt("FEDS_TB", "Back")}};
+        break;
+      case Page::ConfirmQuit:
+      case Page::ConfirmNew:
+        it = {{gxt("FEM_NO", "No")}, {gxt("FEM_YES", "Yes")}};
+        break;
+      default:
+        break;
+    }
+    return it;
+  }
+  std::string pageTitle() {
+    switch (page) {
+      case Page::Main: return gxt("FEM_MM", "Main Menu");
+      case Page::Pause: return gxt("FEM_MM", "Main Menu");
+      case Page::StartGame: return gxt("FEN_STA", "Start Game");
+      case Page::Options: return gxt("FEP_OPT", "Options");
+      case Page::Display: return gxt("FEH_DIS", "Display");
+      case Page::Controls: return gxt("FEH_CON", "Controller");
+      case Page::Map: return gxt("FEH_MAP", "Map");
+      case Page::ConfirmQuit: return gxt("FEP_QUI", "Quit Game");
+      case Page::ConfirmNew: return gxt("FEH_SGA", "Start New Game");
+      default: return "";
+    }
+  }
+  void openMenu(Page p) {
+    inMenu = true;
+    pageStack.clear();
+    page = p;
+    sel = 0;
+    pageTime = 0;
+  }
+  void goPage(Page p) {
+    pageStack.push_back(page);
+    page = p;
+    sel = 0;
+    pageTime = 0;
+    mapZoom = 1, mapPan[0] = mapPan[1] = 0;
+  }
+  void goBack() {
+    if (pageStack.empty()) {
+      if (page == Page::Pause) resumeGame();
+      return;
+    }
+    page = pageStack.back();
+    pageStack.pop_back();
+    sel = 0;
+    pageTime = 0;
+  }
+  void resumeGame() {
+    inMenu = false;
+    wantCapture = true;
+  }
+  void newGame() {
+    // A new game starts on Grove Street in front of CJ's house.
+    player = sa::Player();
+    sa::Hit h = collision.raycast({2495, -1687, 1200}, {2495, -1687, -100});
+    player.pos = {2495, -1687, h.hit ? 1200 - h.t * 1300 + 0.05f : 14.f};
+    cam.yaw = 1.5708f - 3.1416f, cam.pitch = -0.2f;
+    clockHours = 12.0f;
+    stats = Stats();
+    walkMode = true;
+    peds.clear();
+    populateNow = true;
+    gameStarted = true;
+    zoneLabel.clear();
+    resumeGame();
+  }
+  void activate(int i) {
+    auto items = menuItems();
+    if (i < 0 || i >= (int)items.size() || !items[i].enabled) return;
+    switch (page) {
+      case Page::Main:
+        if (i == 0) goPage(Page::StartGame);
+        if (i == 1) goPage(Page::Options);
+        if (i == 2) goPage(Page::ConfirmQuit);
+        break;
+      case Page::Pause:
+        if (i == 0) resumeGame();
+        if (i == 1) goPage(Page::Map);
+        if (i == 2) goPage(Page::ConfirmNew);
+        if (i == 3) goPage(Page::Options);
+        if (i == 4) goPage(Page::ConfirmQuit);
+        break;
+      case Page::StartGame:
+        if (i == 0) newGame();
+        if (i == 2) goBack();
+        break;
+      case Page::Options:
+        if (i == 0) goPage(Page::Display);
+        if (i == 1) goPage(Page::Controls);
+        if (i == 2) goBack();
+        break;
+      case Page::Display:
+        if (i <= 1) adjust(i, 1);
+        if (i == 2) frameLimit = !frameLimit;
+        if (i == 3) hudOn = !hudOn;
+        if (i == 4) grassOn = !grassOn;
+        if (i == 5) pedsOn = !pedsOn;
+        if (i == 6) carsOn = !carsOn;
+        if (i == 7) goBack();
+        break;
+      case Page::Controls:
+        goBack();
+        break;
+      case Page::ConfirmQuit:
+        if (i == 0) goBack();
+        else wantQuit = true;
+        break;
+      case Page::ConfirmNew:
+        if (i == 0) goBack();
+        else newGame();
+        break;
+      default:
+        break;
+    }
+  }
+  void adjust(int i, int dir) {
+    if (page != Page::Display) return;
+    if (i == 0) brightness = std::clamp(brightness + dir * 0.1f, 0.5f, 1.5f);
+    else if (i == 1) drawScale = std::clamp(drawScale + dir * 0.26f, 0.4f, 3.0f);
+    else if (i >= 2 && i <= 6) activate(i);
+  }
+  // Keyboard: arrows/WASD move, Enter/Space select, Esc/Backspace back. Returns true when handled.
+  bool menuKey(unsigned short k) {
+    if (!inMenu) return false;
+    if (page == Page::Title) {
+      page = Page::Main, sel = 0, pageTime = 0;
+      return true;
+    }
+    auto items = menuItems();
+    int n = (int)items.size();
+    auto step = [&](int d) {
+      for (int t = 0; t < n; t++) {
+        sel = (sel + d + n) % n;
+        if (items[sel].enabled) break;
+      }
+    };
+    if (page == Page::Map) {
+      if (k == 53 || k == 51 || k == 36) goBack();
+      if (k == 24 || k == 69) mapZoom = std::min(6.f, mapZoom * 1.25f);   // = +
+      if (k == 27 || k == 78) mapZoom = std::max(1.f, mapZoom / 1.25f);   // - 
+      float st = 0.08f / mapZoom;
+      if (k == 126 || k == 13) mapPan[1] -= st;
+      if (k == 125 || k == 1) mapPan[0] += 0, mapPan[1] += st;
+      if (k == 123 || k == 0) mapPan[0] -= st;
+      if (k == 124 || k == 2) mapPan[0] += st;
+      return true;
+    }
+    if (n == 0) return true;
+    if (k == 126 || k == 13) step(-1);
+    else if (k == 125 || k == 1) step(1);
+    else if (k == 123 || k == 0) adjust(sel, -1);
+    else if (k == 124 || k == 2) adjust(sel, 1);
+    else if (k == 36 || k == 49 || k == 76) activate(sel);
+    else if (k == 53 || k == 51) goBack();
+    return true;
+  }
+  void menuClick() {
+    if (!inMenu) return;
+    if (page == Page::Title) {
+      page = Page::Main, sel = 0, pageTime = 0;
+      return;
+    }
+    for (size_t i = 0; i < itemRects.size(); i++)
+      if (mouseY >= itemRects[i].y0 && mouseY < itemRects[i].y1) {
+        sel = (int)i;
+        auto items = menuItems();
+        if (i < items.size() && items[i].slider >= 0) adjust((int)i, mouseX > lastW * 0.6f ? 1 : -1);
+        else activate((int)i);
+        return;
+      }
+  }
+  void menuHover() {
+    for (size_t i = 0; i < itemRects.size(); i++)
+      if (mouseY >= itemRects[i].y0 && mouseY < itemRects[i].y1) {
+        auto items = menuItems();
+        if (i < items.size() && items[i].enabled) sel = (int)i;
+      }
+  }
+  float lastW = 1600, lastH = 900;
+  void tickMenu(float dt) {
+    menuTime += dt;
+    pageTime += dt;
+    if (page == Page::Title && pageTime > 4.0f) page = Page::Main, pageTime = 0;
+  }
+  void encodeMenu(id<MTLCommandBuffer> cb, MTLRenderPassDescriptor* rp) {
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+    rp.depthAttachment.loadAction = MTLLoadActionClear;
+    rp.depthAttachment.clearDepth = 0.0;
+    rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+    if (!needMips.empty()) {
+      id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+      for (auto& t : needMips) [bl generateMipmapsForTexture:t];
+      [bl endEncoding];
+      needMips.clear();
+    }
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    float W = (float)rp.colorAttachments[0].texture.width, H = (float)rp.colorAttachments[0].texture.height;
+    lastW = W, lastH = H;
+    drawMenu(enc, W, H);
+    [enc endEncoding];
+  }
+  void drawMenu(id<MTLRenderCommandEncoder> enc, float W, float H) {
+    const float S = H / 448.f;
+    auto nx = [&](float px) { return px / W * 2 - 1; };
+    auto ny = [&](float py) { return 1 - py / H * 2; };
+    auto quad = [&](std::vector<HV>& o, float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1,
+                    const float* c) {
+      HV a{nx(x0), ny(y0), u0, v0, c[0], c[1], c[2], c[3]}, b{nx(x1), ny(y0), u1, v0, c[0], c[1], c[2], c[3]},
+          cc{nx(x1), ny(y1), u1, v1, c[0], c[1], c[2], c[3]}, d{nx(x0), ny(y1), u0, v1, c[0], c[1], c[2], c[3]};
+      o.insert(o.end(), {a, b, cc, a, cc, d});
+    };
+    auto draw = [&](id<MTLRenderPipelineState> pso, std::vector<HV>& v, id<MTLTexture> tex) {
+      if (v.empty() || (pso != hudSolidPso && !tex)) {
+        v.clear();
+        return;
+      }
+      id<MTLBuffer> b = [device newBufferWithBytes:v.data() length:v.size() * sizeof(HV) options:0];
+      [enc setRenderPipelineState:pso];
+      [enc setVertexBuffer:b offset:0 atIndex:0];
+      if (tex) {
+        [enc setFragmentTexture:tex atIndex:0];
+        [enc setFragmentSamplerState:samplers[8] atIndex:0];
+      }
+      [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:v.size()];
+      v.clear();
+    };
+    auto glyph = [&](int style, unsigned char ch) -> int {
+      if (style == 0) return ch >= 32 && ch < 32 + 144 ? ch - 32 : 0;
+      if (ch >= '0' && ch <= '9') return 144 + (ch - '0');
+      if (ch == ':') return 154;
+      if (ch >= 'a' && ch <= 'z') ch = (unsigned char)(ch - 32);
+      if (ch >= 'A' && ch <= 'Z') return 155 + (ch - 'A');
+      return ch >= 32 ? ch - 32 : 0;
+    };
+    auto propOf = [&](int style, int g) { return fontProp[style == 1 ? 1 : 0][std::clamp(g, 0, 207)]; };
+    auto textWidth = [&](int style, const std::string& str, float sx) {
+      float w = 0;
+      for (unsigned char ch : str) w += (ch == ' ' ? 12.f : propOf(style, glyph(style, ch))) * sx;
+      return w * S;
+    };
+    std::vector<HV> txt[2];
+    auto addText = [&](int style, const std::string& str, float x, float y, float sx, float sy, const float* c) {
+      std::vector<HV>& o = txt[style == 1 ? 1 : 0];
+      for (unsigned char ch : str) {
+        if (ch == ' ') {
+          x += 12.f * sx * S;
+          continue;
+        }
+        int g = glyph(style, ch);
+        float u0 = (g % 16) * 32.f / 512.f, v0 = (g / 16) * 40.f / 512.f;
+        quad(o, x, y, x + 32.f * sx * S, y + 20.f * sy * S, u0, v0, u0 + 32.f / 512.f, v0 + 40.f / 512.f, c);
+        x += propOf(style, g) * sx * S;
+      }
+    };
+    auto outlined = [&](int style, const std::string& str, float x, float y, float sx, float sy, const float* c, float ol) {
+      const float black[4] = {0, 0, 0, c[3]};
+      for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++)
+          if (dx || dy) addText(style, str, x + dx * ol * S, y + dy * ol * S, sx, sy, black);
+      addText(style, str, x, y, sx, sy, c);
+    };
+    auto flushText = [&] {
+      draw(hudTextPso, txt[0], fontTex[0]);
+      draw(hudTextPso, txt[1], fontTex[1]);
+    };
+    [enc setDepthStencilState:depthOff];
+    [enc setCullMode:MTLCullModeNone];
+    std::vector<HV> img, solid;
+    float fadeIn = std::min(1.f, pageTime * 3.f);
+    itemRects.clear();
+    // ---- title screen ----
+    if (page == Page::Title) {
+      float a = std::min(1.f, std::min(pageTime * 1.5f, (4.0f - pageTime) * 1.5f));
+      const float c[4] = {1, 1, 1, std::max(0.f, a)};
+      float side = std::min(W, H * 4.f / 3.f), hh = side * 0.75f;  // the art is authored for a 4:3 screen
+      quad(img, (W - side) / 2, (H - hh) / 2, (W + side) / 2, (H + hh) / 2, 0, 0, 1, 1, c);
+      draw(hudImgPso, img, feTex["title_pc_us"]);
+      return;
+    }
+    // ---- background art: a different picture per page, like the original ----
+    const char* art = "back8";
+    switch (page) {
+      case Page::Pause: art = "back2"; break;
+      case Page::StartGame: art = "back3"; break;
+      case Page::Options: art = "back4"; break;
+      case Page::Display: art = "back5"; break;
+      case Page::Controls: art = "back6"; break;
+      case Page::ConfirmQuit: case Page::ConfirmNew: art = "back7"; break;
+      default: break;
+    }
+    if (page != Page::Map) {
+      const float c[4] = {1, 1, 1, fadeIn};
+      if (std::string(art) == "back8") {
+        // Main menu: the Vinewood sign across the top (512 x 256).
+        float w = W, h = W * 0.5f;
+        if (h > H * 0.75f) h = H * 0.75f, w = h * 2;
+        quad(img, (W - w) / 2, H * 0.06f, (W + w) / 2, H * 0.06f + h, 0, 0, 1, 1, c);
+      } else {
+        float side = H * 0.92f;
+        quad(img, W - side - H * 0.04f, H * 0.04f, W - H * 0.04f, H * 0.04f + side, 0, 0, 1, 1, c);
+      }
+      draw(hudImgPso, img, feTex[art]);
+    }
+    const float white[4] = {1, 1, 1, fadeIn};
+    const float dim[4] = {0.55f, 0.62f, 0.71f, fadeIn};
+    const float off[4] = {0.35f, 0.38f, 0.42f, fadeIn};
+    const float gold[4] = {0.83f, 0.70f, 0.42f, fadeIn};
+    // ---- map page ----
+    if (page == Page::Map) {
+      float side = std::min(W, H) * 0.86f * mapZoom;
+      float cx = W / 2 - mapPan[0] * side, cy = H / 2 - mapPan[1] * side;
+      const float c[4] = {1, 1, 1, 1};
+      quad(img, cx - side / 2, cy - side / 2, cx + side / 2, cy + side / 2, 0, 0, 1, 1, c);
+      draw(hudImgPso, img, radarTex);
+      // Player blip.
+      float px = cx + (player.pos.x / 6000.f) * side, py = cy - (player.pos.y / 6000.f) * side;
+      if (id<MTLTexture> ctr = hudTex["radar_centre"]) {
+        float h = 9.f * S, a = -(player.heading - 1.5708f);
+        float co = std::cos(a), si = std::sin(a);
+        float cr[4][2] = {{-h, -h}, {h, -h}, {h, h}, {-h, h}}, uv[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+        HV v[4];
+        for (int i = 0; i < 4; i++) {
+          float x = cr[i][0] * co - cr[i][1] * si, y = cr[i][0] * si + cr[i][1] * co;
+          v[i] = HV{nx(px + x), ny(py + y), uv[i][0], uv[i][1], 1, 1, 1, 1};
+        }
+        img.insert(img.end(), {v[0], v[1], v[2], v[0], v[2], v[3]});
+        draw(hudImgPso, img, ctr);
+      }
+      outlined(0, pageTitle(), 30.f * S, 18.f * S, 1.3f, 2.4f, white, 1.2f);
+      std::string zn = zoneText.empty() ? "" : zoneText;
+      if (!zn.empty()) outlined(2, zn, 32.f * S, H - 40.f * S, 0.6f, 1.2f, white, 1.f);
+      outlined(2, "+ -  ZOOM    ARROWS  MOVE    ESC  BACK", W - 32.f * S - textWidth(2, "+ -  ZOOM    ARROWS  MOVE    ESC  BACK", 0.45f),
+               H - 30.f * S, 0.45f, 0.9f, dim, 0.8f);
+      flushText();
+      return;
+    }
+    // ---- header and items ----
+    if (page != Page::Main) outlined(0, pageTitle(), 30.f * S, 18.f * S, 1.3f, 2.4f, white, 1.2f);
+    auto items = menuItems();
+    bool confirm = page == Page::ConfirmQuit || page == Page::ConfirmNew;
+    float y = page == Page::Main ? 262.f * S : 120.f * S;
+    if (confirm) {
+      std::string q = page == Page::ConfirmQuit
+                          ? gxt("FEQ_SRE", "Are you sure you want to quit?")
+                          : std::string("Start a new game? Progress since the last save will be lost.");
+      // Word-wrap the question into lines that fit the left half.
+      std::vector<std::string> lines;
+      std::string line, word;
+      std::stringstream ss(q);
+      while (ss >> word) {
+        std::string t = line.empty() ? word : line + " " + word;
+        if (textWidth(2, t, 0.55f) > W * 0.48f && !line.empty()) lines.push_back(line), line = word;
+        else line = t;
+      }
+      if (!line.empty()) lines.push_back(line);
+      for (auto& l : lines) {
+        outlined(2, l, 40.f * S, y, 0.55f, 1.1f, gold, 1.f);
+        y += 24.f * S;
+      }
+      y += 20.f * S;
+    }
+    float rowH = (page == Page::Main ? 34.f : 27.f) * S;
+    float sx = page == Page::Main ? 0.95f : 0.7f, sy = sx * 2.f;
+    for (size_t i = 0; i < items.size(); i++) {
+      const Item& it = items[i];
+      bool on = (int)i == sel && it.enabled;
+      const float* col = !it.enabled && page != Page::Controls ? off : on ? white : dim;
+      if (page == Page::Controls && !it.enabled) col = dim;
+      float x = page == Page::Main ? (W - textWidth(2, it.label, sx)) / 2 : 48.f * S;
+      outlined(2, it.label, x, y, sx, sy, col, 1.f);
+      if (!it.value.empty()) outlined(2, it.value, 300.f * S, y, sx, sy, on ? gold : col, 1.f);
+      if (it.slider >= 0) {
+        for (int k = 0; k < 10; k++) {
+          const float lit[4] = {0.83f, 0.70f, 0.42f, fadeIn}, unlit[4] = {0.2f, 0.22f, 0.25f, fadeIn};
+          float bx = 300.f * S + k * 11.f * S, bh = (6.f + k * 1.2f) * S;
+          quad(solid, bx, y + 20.f * sy * S - bh, bx + 8.f * S, y + 20.f * sy * S, 0, 0, 0, 0, k < it.slider ? lit : unlit);
+        }
+        draw(hudSolidPso, solid, nil);
+      }
+      itemRects.push_back({y - 4.f * S, y + rowH - 4.f * S});
+      y += rowH;
+    }
+    std::string help = page == Page::Main ? "ENTER  SELECT      ESC  BACK" : "ENTER  SELECT      ARROWS  CHANGE      ESC  BACK";
+    outlined(2, help, W - 32.f * S - textWidth(2, help, 0.45f), H - 30.f * S, 0.45f, 0.9f, dim, 0.8f);
+    flushText();
+    // Mouse pointer from fronten_pc.txd.
+    if (mouseX >= 0)
+      if (id<MTLTexture> m = feTex["mouse"]) {
+        const float c[4] = {1, 1, 1, 1};
+        quad(img, mouseX, mouseY, mouseX + 16.f * S, mouseY + 16.f * S, 0, 0, 1, 1, c);
+        draw(hudImgPso, img, m);
+      }
+  }
+  // ---- characters ----
+  // CJ's default outfit, as in a new game: head (face + hair), white vest, hands, blue jeans, black sneakers.
+  bool buildCJ(const std::string& dataDir) {
+    if (!playerImg.open(sa::resolvePath(dataDir, "models/player.img"))) return false;
+    struct Piece {
+      const char* dff;
+      std::vector<const char*> txd;  // one texture dictionary per material, in order
+    };
+    const Piece pieces[] = {{"head", {"player_face", "bald"}},
+                            {"vest", {"vest"}},
+                            {"hands", {"hands"}},
+                            {"jeans", {"jeansdenim"}},
+                            {"sneaker", {"sneakerbincblk"}}};
+    std::vector<id<MTLTexture>> mips;
+    std::lock_guard<std::mutex> lk(txdMutex);
+    for (auto& pc : pieces) {
+      sa::Span s;
+      auto part = std::make_unique<CharTemplate::Part>();
+      if (!playerImg.find(std::string(pc.dff) + ".dff", s) || !sa::parseDff(s, part->md, false, &part->skin) ||
+          !part->skin.valid())
+        return false;
+      GpuModel& gm = part->gpu;
+      gm.ib = [device newBufferWithBytes:part->md.indices.data() length:part->md.indices.size() * 4 options:0];
+      for (size_t i = 0; i < part->md.subs.size(); i++) {
+        const sa::SubMesh& sm = part->md.subs[i];
+        std::string txd = std::string("pimg:") + pc.txd[std::min(i, pc.txd.size() - 1)];
+        loadTxdLocked(txd, mips);
+        auto& tc = txds[txd].tex;
+        GpuSub g;
+        g.first = sm.firstIndex, g.count = sm.indexCount;
+        g.tex = tc.empty() ? white : tc.begin()->second.tex;
+        g.alphaTest = !tc.empty() && tc.begin()->second.alpha;
+        for (int k = 0; k < 4; k++) g.color[k] = 1;
+        gm.subs.push_back(g);
+      }
+      gm.state = 1;
+      playerTpl.parts.push_back(std::move(part));
+    }
+    needMips.insert(needMips.end(), mips.begin(), mips.end());
+    playerTpl.animGroup = "player";
+    playerTpl.state = 1;
+    return true;
+  }
+  // Thread-safe: loads a single-part ped model with its skeleton.
+  void buildPedTemplate(const std::string& model, const std::string& txd, const std::string& group, CharTemplate& t,
+                        std::vector<id<MTLTexture>>& mips) {
+    auto part = std::make_unique<CharTemplate::Part>();
+    if (!buildModel(model, txd, part->gpu, mips, &part->md, &part->skin) || !part->skin.valid()) {
+      t.state = 2;
+      return;
+    }
+    t.parts.push_back(std::move(part));
+    t.animGroup = group;
+    t.state = 1;
+  }
+  void initInstance(CharInstance& ci, const CharTemplate& t) {
+    ci.tpl = &t;
+    ci.anims.assign(t.parts.size(), sa::Animator());
+    ci.vb.assign(t.parts.size(), {});
+    float mn = 1e9f;
+    for (size_t i = 0; i < t.parts.size(); i++) {
+      const auto& pt = *t.parts[i];
+      ci.anims[i].init(pt.skin);
+      for (int k = 0; k < 3; k++)
+        ci.vb[i][k] = [device newBufferWithLength:std::max<size_t>(1, pt.md.verts.size()) * sizeof(sa::Vertex) options:0];
+      ci.anims[i].play(ifp.find("idle_stance"), 0.001f, true);
+      ci.anims[i].advance(0.01f);
+      ci.anims[i].skinMatrices(boneMats);
+      sa::skinVertices(pt.md, pt.skin, boneMats, skinned);
+      for (auto& v : skinned) mn = std::min(mn, v.pz);
+      std::memcpy([ci.vb[i][0] contents], skinned.data(), skinned.size() * sizeof(sa::Vertex));
+    }
+    ci.minZ = mn < 1e8f ? mn : 0;  // feet height in the idle pose
+  }
+  void animateInstance(CharInstance& ci, const sa::IfpAnim* a, float fade, bool loop, float speed, float dt) {
+    if (!ci.tpl) return;
+    ci.ring = (ci.ring + 1) % 3;
+    for (size_t i = 0; i < ci.anims.size(); i++) {
+      const auto& pt = *ci.tpl->parts[i];
+      ci.anims[i].play(a, fade, loop);
+      ci.anims[i].setSpeed(speed);
+      ci.anims[i].advance(dt);
+      ci.anims[i].skinMatrices(boneMats);
+      sa::skinVertices(pt.md, pt.skin, boneMats, skinned);
+      std::memcpy([ci.vb[i][ci.ring] contents], skinned.data(), skinned.size() * sizeof(sa::Vertex));
+    }
+  }
+  void initCharacter(const std::string& dataDir) {
+    if (!ifp.load(sa::resolvePath(dataDir, "anim/ped.ifp"))) {
+      std::fprintf(stderr, "warning: cannot load anim/ped.ifp\n");
+      return;
+    }
+    playerIsCJ = buildCJ(dataDir);
+    if (!playerIsCJ) {
+      std::fprintf(stderr, "warning: CJ clothing not found in models/player.img, using the fam1 ped\n");
+      playerTpl.parts.clear();
+      std::vector<id<MTLTexture>> mips;
+      buildPedTemplate("fam1", "fam1", "man", playerTpl, mips);
+      needMips.insert(needMips.end(), mips.begin(), mips.end());
+    }
+    if (playerTpl.state == 1) initInstance(playerChar, playerTpl);
+  }
+  void updateCharacter(float dt) {
+    if (!playerChar.tpl) return;
+    const sa::Player& p = player;
+    const sa::IfpAnim* a = ifp.find("idle_stance");
+    bool loop = true;
+    float fade = 0.2f, speed = 1.0f;
+    if (!p.grounded) {
+      airTime += dt;
+      if (airTime < 0.3f && p.vel.z > 0) a = ifp.find("jump_launch"), loop = false, fade = 0.08f;
+      else if (p.vel.z > -3.0f) a = ifp.find("jump_glide");
+      else a = ifp.find("fall_fall");
+    } else {
+      if (!wasGrounded && airTime > 0.25f) landTimer = 0.3f;
+      airTime = 0;
+      if (landTimer > 0) {
+        landTimer -= dt;
+        a = ifp.find("jump_land");
+        loop = false;
+        fade = 0.06f;
+      } else if (p.speed2d > 7.2f) {
+        a = ifp.find("sprint_civi");
+        speed = std::clamp(p.speed2d / 7.5f, 0.6f, 1.5f);
+      } else if (p.speed2d > 3.5f) {
+        a = ifp.find("run_player");
+        speed = std::clamp(p.speed2d / 4.6f, 0.6f, 1.5f);
+      } else if (p.speed2d > 0.3f) {
+        a = ifp.find("walk_player");
+        speed = std::clamp(p.speed2d / 1.8f, 0.6f, 1.6f);
+      }
+    }
+    wasGrounded = p.grounded;
+    animateInstance(playerChar, a, fade, loop, speed, dt);
+  }
+  // ---- population: pedestrians and parked cars ----
+  void initPopulation(const std::string& dataDir) {
+    std::string err;
+    if (!pop.load(dataDir, world.img, err)) {
+      std::fprintf(stderr, "warning: population data: %s\n", err.c_str());
+      return;
+    }
+    for (auto& kv : pop.vehicles) {
+      const sa::VehicleDef& v = kv.second;
+      sa::VehicleOpts o;
+      o.wheelScaleF = v.wheelScaleF, o.wheelScaleR = v.wheelScaleR;
+      vehOpts[v.model] = o;
+      sa::ObjDef d;
+      d.id = v.id, d.model = v.model, d.txd = v.txd, d.drawDist = 150;
+      if (!world.defs.count(v.id)) world.defs[v.id] = d;
+      if (!world.txdParent.count(v.txd)) world.txdParent[v.txd] = "vehicle";
+    }
+  }
+  const sa::IfpAnim* walkAnimFor(const std::string& group) {
+    static const std::pair<const char*, const char*> map[] = {
+        {"woman", "woman_walknorm"},    {"busywoman", "woman_walkbusy"}, {"sexywoman", "woman_walksexy"},
+        {"oldwoman", "woman_walkold"},  {"fatwoman", "woman_walkfatold"}, {"pro", "woman_walkpro"},
+        {"oldman", "walk_old"},         {"fatman", "walk_fat"},           {"oldfatman", "walk_fatold"},
+        {"gang1", "walk_gang1"},        {"gang2", "walk_gang2"},          {"shopping", "woman_walkshop"},
+        {"man", "walk_civi"}};
+    for (auto& m : map)
+      if (group == m.first)
+        if (const sa::IfpAnim* a = ifp.find(m.second)) return a;
+    return ifp.find("walk_civi");
+  }
+  // Ped models that belong around the player, from pedgrp.dat (plus the local gang in its own hood).
+  std::vector<std::string> pedPool() {
+    int city = pop.cityAt(player.pos.x, player.pos.y);
+    if (city == 0) city = 1;
+    std::vector<std::string> pool = pop.groupNames(pop.pedGroups, "CASUAL_POOR", city);
+    auto avg = pop.groupNames(pop.pedGroups, "CASUAL_AVERAGE", city);
+    pool.insert(pool.end(), avg.begin(), avg.end());
+    if (zoneLabel == "GAN" || zoneLabel == "ELCO" || zoneLabel == "IWD")
+      for (const char* g : {"fam1", "fam2", "fam3", "fam1", "fam2", "fam3"}) pool.push_back(g);
+    pool.erase(std::remove_if(pool.begin(), pool.end(), [&](const std::string& n) { return !pop.pedByName.count(n); }),
+               pool.end());
+    return pool;
+  }
+  CharTemplate* requestPedTemplate(const std::string& model, bool sync) {
+    auto& slot = pedTpl[model];
+    if (!slot) slot = std::make_unique<CharTemplate>();
+    CharTemplate* t = slot.get();
+    if (t->state != 0) return t;
+    const sa::PedDef& d = pop.peds[pop.pedByName[model]];
+    if (sync || !async) {
+      std::vector<id<MTLTexture>> mips;
+      buildPedTemplate(d.model, d.txd, d.animGroup, *t, mips);
+      needMips.insert(needMips.end(), mips.begin(), mips.end());
+      return t;
+    }
+    t->state = 3;
+    std::string m = d.model, tx = d.txd, g = d.animGroup;
+    LoadJob j;
+    j.defId = -1;
+    j.fn = [this, t, m, tx, g] {
+      std::vector<id<MTLTexture>> mips;
+      buildPedTemplate(m, tx, g, *t, mips);
+      std::lock_guard<std::mutex> lk(doneMutex);
+      LoadDone ld;
+      ld.defId = -1;
+      ld.mips = std::move(mips);
+      done.push_back(std::move(ld));
+    };
+    {
+      std::lock_guard<std::mutex> lk(jobMutex);
+      jobs.push_front(std::move(j));
+    }
+    jobCv.notify_one();
+    return t;
+  }
+  // Ground under (x, y) near height z: returns false when there is none within the probe range.
+  bool groundAt(float x, float y, float zTop, float zBottom, sa::Hit& h, float& gz) {
+    h = collision.raycast({x, y, zTop}, {x, y, zBottom});
+    if (!h.hit) return false;
+    gz = zTop + (zBottom - zTop) * h.t;
+    return true;
+  }
+  void updatePeds(float dt) {
+    // Despawn far peds.
+    for (size_t i = 0; i < peds.size();) {
+      float dx = peds[i]->body.pos.x - player.pos.x, dy = peds[i]->body.pos.y - player.pos.y;
+      if (!pedsOn || dx * dx + dy * dy > 85.f * 85.f || peds[i]->body.pos.z < player.pos.z - 60) {
+        peds[i] = std::move(peds.back());
+        peds.pop_back();
+      } else {
+        i++;
+      }
+    }
+    if (!pedsOn) return;
+    float day = std::clamp(atmos.day, 0.f, 1.f);
+    size_t maxPeds = (size_t)(6 + 10 * day);
+    pedSpawnTimer -= dt;
+    int tries = populateNow ? 400 : 6;
+    std::uniform_real_distribution<float> U(0.f, 1.f);
+    while (peds.size() < maxPeds && (populateNow || pedSpawnTimer <= 0) && tries-- > 0) {
+      std::vector<std::string> pool = pedPool();
+      if (pool.empty()) break;
+      float ang = U(rng) * 6.2831853f, dist = (populateNow ? 6.f : 30.f) + U(rng) * (populateNow ? 50.f : 32.f);
+      float x = player.pos.x + std::cos(ang) * dist, y = player.pos.y + std::sin(ang) * dist;
+      sa::Hit h;
+      float gz;
+      if (!groundAt(x, y, player.pos.z + 25.f, player.pos.z - 25.f, h, gz)) continue;
+      if (!pedSurf[h.material] || h.normal.z < 0.85f) continue;
+      std::string model = pool[rng() % pool.size()];
+      CharTemplate* t = requestPedTemplate(model, populateNow);
+      if (t->state != 1) {
+        pedSpawnTimer = 0.1f;
+        break;
+      }
+      auto pd = std::make_unique<Ped>();
+      pd->model = model;
+      initInstance(pd->ch, *t);
+      pd->body.pos = {x, y, gz + 0.05f};
+      pd->yaw = U(rng) * 6.2831853f;
+      pd->body.heading = pd->yaw;
+      pd->think = U(rng) * 0.3f;
+      pd->walk = walkAnimFor(t->animGroup);
+      peds.push_back(std::move(pd));
+      pedSpawnTimer = 0.35f;
+    }
+    std::uniform_real_distribution<float> turn(1.4f, 3.1f);
+    for (auto& pp : peds) {
+      Ped& pd = *pp;
+      pd.life += dt;
+      pd.think -= dt;
+      sa::V3 pos = pd.body.pos;
+      if (pd.think <= 0) {
+        pd.think = 0.3f;
+        // Look 1.6 m ahead: keep walking only on pavement, without walls or drops.
+        float ax = pos.x + std::cos(pd.yaw) * 1.6f, ay = pos.y + std::sin(pd.yaw) * 1.6f;
+        sa::Hit g;
+        float gz;
+        bool ok = groundAt(ax, ay, pos.z + 1.2f, pos.z - 1.5f, g, gz) && pedSurf[g.material] && std::fabs(gz - pos.z) < 0.7f;
+        if (ok) {
+          sa::Hit wall = collision.raycast({pos.x, pos.y, pos.z + 1.0f}, {ax, ay, pos.z + 1.0f});
+          ok = !wall.hit;
+        }
+        float px = player.pos.x - pos.x, py = player.pos.y - pos.y;
+        if (px * px + py * py < 2.2f && (px * std::cos(pd.yaw) + py * std::sin(pd.yaw)) > 0) ok = false;
+        if (!ok || pd.stuck > 0.8f) {
+          pd.yaw += (rng() & 1 ? 1.f : -1.f) * turn(rng);
+          pd.stuck = 0;
+        }
+      }
+      sa::PlayerInput in;
+      in.camYaw = pd.yaw;
+      in.forward = 1;
+      in.walk = true;
+      pd.body.update(collision, in, dt);
+      pushOutOfCars(pd.body.pos, 0.35f);
+      pd.stuck = pd.body.speed2d < 0.3f ? pd.stuck + dt : 0;
+      float sp = std::clamp(pd.body.speed2d / 1.6f, 0.6f, 1.4f);
+      if (pd.body.speed2d < 0.2f) animateInstance(pd.ch, ifp.find("idle_stance"), 0.25f, true, 1.f, dt);
+      else animateInstance(pd.ch, pd.walk, 0.25f, true, sp, dt);
+    }
+    populateNow = false;
+  }
+  // Parked cars from the map's car generators (random models from cargrp.dat where the map says -1).
+  void updateParkedCars(float dt) {
+    carScanTimer -= dt;
+    if (carScanTimer > 0 && !populateNow) return;
+    carScanTimer = 0.5f;
+    const float inR = 130.f, outR = 170.f;
+    for (auto it = parked.begin(); it != parked.end();) {
+      float dx = it->second.pos[0] - player.pos.x, dy = it->second.pos[1] - player.pos.y;
+      if (!carsOn || dx * dx + dy * dy > outR * outR) it = parked.erase(it);
+      else ++it;
+    }
+    if (!carsOn) return;
+    for (size_t gi = 0; gi < pop.carGens.size(); gi++) {
+      const sa::CarGen& g = pop.carGens[gi];
+      float dx = g.pos[0] - player.pos.x, dy = g.pos[1] - player.pos.y;
+      if (dx * dx + dy * dy > inR * inR || parked.count((int)gi)) continue;
+      uint64_t h = (uint64_t)gi * 0x9E3779B97F4A7C15ULL;
+      h ^= h >> 29;
+      int id = g.model;
+      if (id < 0) {
+        auto names = pop.groupNames(pop.carGroups, "CASUAL_POOR", std::max(1, pop.cityAt(g.pos[0], g.pos[1])));
+        if (names.empty()) continue;
+        auto f = pop.vehicleByName.find(names[h % names.size()]);
+        if (f == pop.vehicleByName.end()) continue;
+        id = f->second;
+      }
+      auto v = pop.vehicles.find(id);
+      if (v == pop.vehicles.end() || v->second.type != "car") continue;
+      ParkedCar pc;
+      pc.id = id;
+      std::copy(g.pos, g.pos + 3, pc.pos);
+      pc.angle = g.angle;  // radians; vehicle models face +Y
+      int c1 = g.col1, c2 = g.col2;
+      auto cc = pop.carColours.find(v->second.model);
+      if ((c1 < 0 || c2 < 0) && cc != pop.carColours.end() && !cc->second.empty()) {
+        auto& pr = cc->second[(h >> 8) % cc->second.size()];
+        if (c1 < 0) c1 = pr[0];
+        if (c2 < 0) c2 = pr[1];
+      }
+      for (int k = 0; k < 2; k++) {
+        int ci = k == 0 ? c1 : c2;
+        auto c = ci >= 0 && ci < (int)pop.palette.size() ? pop.palette[ci] : std::array<uint8_t, 3>{200, 200, 200};
+        for (int j = 0; j < 3; j++) pc.col[k][j] = c[j] / 255.f;
+        pc.col[k][3] = 1;
+      }
+      parked[(int)gi] = pc;
+    }
+  }
+  // Places a parked car on the ground once its model (and so its height) is known.
+  void settleCar(ParkedCar& pc, const GpuModel& gm) {
+    sa::Hit h;
+    float gz;
+    if (groundAt(pc.pos[0], pc.pos[1], pc.pos[2] + 3.f, pc.pos[2] - 8.f, h, gz)) pc.pos[2] = gz - gm.minZ;
+    else pc.pos[2] -= gm.minZ;
+    pc.placed = true;
+  }
+  // Keeps a character's feet point outside the parked cars' boxes.
+  void pushOutOfCars(sa::V3& p, float radius) {
+    for (auto& kv : parked) {
+      const ParkedCar& pc = kv.second;
+      if (!pc.placed) continue;
+      auto it = models.find(pc.id);
+      if (it == models.end() || it->second.state != 1) continue;
+      const GpuModel& gm = it->second;
+      float dx = p.x - pc.pos[0], dy = p.y - pc.pos[1];
+      if (dx * dx + dy * dy > 64.f) continue;
+      float c = std::cos(pc.angle), s = std::sin(pc.angle);
+      float lx = dx * c + dy * s, ly = -dx * s + dy * c, lz = p.z - pc.pos[2];
+      if (lz < gm.bmin[2] - 0.5f || lz > gm.bmax[2] - 0.2f) continue;
+      float x0 = gm.bmin[0] - radius, x1 = gm.bmax[0] + radius, y0 = gm.bmin[1] - radius, y1 = gm.bmax[1] + radius;
+      if (lx <= x0 || lx >= x1 || ly <= y0 || ly >= y1) continue;
+      float pushes[4] = {lx - x0, x1 - lx, ly - y0, y1 - ly};
+      int m = (int)(std::min_element(pushes, pushes + 4) - pushes);
+      if (m == 0) lx = x0;
+      else if (m == 1) lx = x1;
+      else if (m == 2) ly = y0;
+      else ly = y1;
+      p.x = pc.pos[0] + lx * c - ly * s;
+      p.y = pc.pos[1] + lx * s + ly * c;
+    }
+  }
+  void updateZone(float dt) {
+    const sa::Zone* z = pop.zoneAt(player.pos.x, player.pos.y, player.pos.z);
+    std::string label = z ? z->label : "";
+    if (label != zoneLabel) {
+      zoneLabel = label;
+      std::string t = label.empty() ? "" : pop.text.get(label);
+      if (!t.empty() && t != zoneText) zoneTimer = 4.5f;
+      if (!t.empty()) zoneText = t;
+    }
+    zoneTimer = std::max(0.f, zoneTimer - dt);
+  }
+  ~Renderer() { stopWorkers(); }
+
+  void startWorkers(int n) {
+    async = true;
+    for (int i = 0; i < n; i++)
+      workers.emplace_back([this] {
+        pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+        for (;;) {
+          LoadJob job;
+          {
+            std::unique_lock<std::mutex> lk(jobMutex);
+            jobCv.wait(lk, [&] { return quitting || !jobs.empty(); });
+            if (quitting) return;
+            job = std::move(jobs.front());
+            jobs.pop_front();
+          }
+          if (job.fn) {
+            @autoreleasepool {
+              job.fn();
+            }
+            continue;
+          }
+          @autoreleasepool {
+            LoadDone d;
+            d.defId = job.defId;
+            buildModel(job.model, job.txd, d.model, d.mips);
+            std::lock_guard<std::mutex> lk(doneMutex);
+            done.push_back(std::move(d));
+          }
+        }
+      });
+  }
+
+  void stopWorkers() {
+    {
+      std::lock_guard<std::mutex> lk(jobMutex);
+      quitting = true;
+    }
+    jobCv.notify_all();
+    for (auto& t : workers) t.join();
+    workers.clear();
+  }
+
+  // Main thread: collect finished loads, then queue the nearest missing models (re-prioritised every frame).
+  void pumpStreaming(const std::vector<std::pair<float, int>>& pending) {
+    std::vector<LoadDone> finished;
+    {
+      std::lock_guard<std::mutex> lk(doneMutex);
+      finished.swap(done);
+    }
+    for (auto& d : finished) {
+      if (d.defId < 0) {  // character template finished on a worker
+        needMips.insert(needMips.end(), d.mips.begin(), d.mips.end());
+        continue;
+      }
+      GpuModel& gm = models[d.defId];
+      uint32_t req = gm.requestedFrame;
+      gm = std::move(d.model);
+      gm.requestedFrame = req;
+      if (gm.state == 1) loadedModels++;
+      needMips.insert(needMips.end(), d.mips.begin(), d.mips.end());
+      inFlight--;
+    }
+    std::lock_guard<std::mutex> lk(jobMutex);
+    std::deque<LoadJob> keep;
+    for (auto& j : jobs) {  // drop stale requests so the nearest objects always load first
+      if (j.fn) {
+        keep.push_back(std::move(j));
+        continue;
+      }
+      models[j.defId].state = 0;
+      inFlight--;
+    }
+    jobs.swap(keep);
+    for (auto& p : pending) {
+      if (inFlight >= 96) break;
+      GpuModel& gm = models[p.second];
+      if (gm.state != 0) continue;
+      auto d = world.defs.find(p.second);
+      if (d == world.defs.end()) {
+        gm.state = 2;
+        continue;
+      }
+      gm.state = 3;
+      inFlight++;
+      jobs.push_back({p.second, d->second.model, d->second.txd});
+    }
+    jobCv.notify_all();
+  }
+
+  void buildWater() {
+    std::vector<sa::Vertex> v;
+    std::vector<uint32_t> idx;
+    for (auto& w : world.water) {
+      uint32_t b = (uint32_t)v.size();
+      for (int i = 0; i < w.count; i++) {
+        sa::Vertex x{w.v[i][0], w.v[i][1], w.v[i][2], 0, 0, 1, w.v[i][0] / 32.f, w.v[i][1] / 32.f, 255, 255, 255, 255};
+        v.push_back(x);
+      }
+      idx.insert(idx.end(), {b, b + 1, b + 2});
+      if (w.count == 4) idx.insert(idx.end(), {b + 2, b + 1, b + 3});
+    }
+    if (idx.empty()) return;
+    waterVB = [device newBufferWithBytes:v.data() length:v.size() * sizeof(sa::Vertex) options:0];
+    waterIB = [device newBufferWithBytes:idx.data() length:idx.size() * 4 options:0];
+    waterIndexCount = (uint32_t)idx.size();
+  }
+
+  static int samplerIndex(int u, int v) {
+    auto c = [](int a) { return a == 2 ? 1 : a == 3 ? 2 : 0; };
+    return c(u) * 3 + c(v);
+  }
+
+  // Caller holds txdMutex.
+  void loadTxdLocked(const std::string& name, std::vector<id<MTLTexture>>& mips, int depth = 0) {
+    if (name.empty() || depth > 8) return;
+    TxdCache& tc = txds[name];
+    if (tc.loaded) return;
+    tc.loaded = true;
+    sa::Span s;
+    std::vector<sa::TextureData> list;
+    if (name.rfind("pimg:", 0) == 0) {  // clothing textures from player.img
+      if (playerImg.find(name.substr(5) + ".txd", s)) sa::parseTxd(s, list, bcSupported);
+    } else if (world.img.find(name + ".txd", s)) {
+      sa::parseTxd(s, list, bcSupported);
+    } else if (name == "vehicle") {  // shared vehicle textures live in a loose file
+      std::string d;
+      if (sa::readFile(sa::resolvePath(world.root, "models/generic/vehicle.txd"), d))
+        sa::parseTxd({(const uint8_t*)d.data(), d.size()}, list, bcSupported);
+    }
+    for (auto& t : list) {
+      MTLPixelFormat fmt = t.format == sa::TexFormat::BC1   ? MTLPixelFormatBC1_RGBA
+                           : t.format == sa::TexFormat::BC2 ? MTLPixelFormatBC2_RGBA
+                           : t.format == sa::TexFormat::BC3 ? MTLPixelFormatBC3_RGBA
+                                                            : MTLPixelFormatBGRA8Unorm;
+      bool genMips = t.format == sa::TexFormat::BGRA8 && t.levels.size() == 1 && (t.widths[0] > 1 || t.heights[0] > 1);
+      MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                   width:t.widths[0]
+                                                                                  height:t.heights[0]
+                                                                               mipmapped:genMips];
+      if (!genMips) d.mipmapLevelCount = t.levels.size();
+      d.usage = MTLTextureUsageShaderRead;
+      d.storageMode = MTLStorageModeShared;
+      id<MTLTexture> tex = [device newTextureWithDescriptor:d];
+      if (!tex) continue;
+      for (size_t i = 0; i < t.levels.size(); i++) {
+        uint32_t w = t.widths[i], h = t.heights[i];
+        NSUInteger bpr = fmt == MTLPixelFormatBGRA8Unorm ? w * 4
+                         : fmt == MTLPixelFormatBC1_RGBA ? std::max(1u, (w + 3) / 4) * 8
+                                                         : std::max(1u, (w + 3) / 4) * 16;
+        NSUInteger rows = fmt == MTLPixelFormatBGRA8Unorm ? h : std::max(1u, (h + 3) / 4);
+        if (t.levels[i].size() < bpr * rows) break;
+        [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:i withBytes:t.levels[i].data() bytesPerRow:bpr];
+      }
+      if (genMips) mips.push_back(tex);
+      tc.tex[t.name] = GpuTex{tex, t.alpha, samplerIndex(t.addrU, t.addrV)};
+    }
+    auto p = world.txdParent.find(name);
+    if (p != world.txdParent.end()) loadTxdLocked(p->second, mips, depth + 1);
+  }
+
+  // Caller holds txdMutex.
+  const GpuTex* findTextureLocked(const std::string& txd, const std::string& name) {
+    std::string cur = txd;
+    for (int d = 0; d < 8 && !cur.empty(); d++) {
+      auto it = txds.find(cur);
+      if (it != txds.end()) {
+        auto t = it->second.tex.find(name);
+        if (t != it->second.tex.end()) return &t->second;
+      }
+      auto p = world.txdParent.find(cur);
+      cur = p == world.txdParent.end() ? "" : p->second;
+    }
+    return nullptr;
+  }
+
+  // Thread-safe: parses a model and its textures and creates the GPU resources.
+  // mdOut/skinOut: also return the CPU-side mesh and skeleton (characters). Vehicles are recognised by name.
+  bool buildModel(const std::string& model, const std::string& txd, GpuModel& gm, std::vector<id<MTLTexture>>& mips,
+                  sa::ModelData* mdOut = nullptr, sa::SkinData* skinOut = nullptr) {
+    gm.state = 2;
+    sa::Span s;
+    sa::ModelData md;
+    auto vo = vehOpts.find(model);
+    const sa::VehicleOpts* veh = vo == vehOpts.end() ? nullptr : &vo->second;
+    if (!world.img.find(model + ".dff", s) || !sa::parseDff(s, md, false, skinOut, veh)) return false;
+    gm.vb = [device newBufferWithBytes:md.verts.data() length:md.verts.size() * sizeof(sa::Vertex) options:0];
+    gm.ib = [device newBufferWithBytes:md.indices.data() length:md.indices.size() * 4 options:0];
+    std::copy(md.center, md.center + 3, gm.center);
+    gm.radius = md.radius;
+    gm.minZ = md.mn[2];
+    std::copy(md.mn, md.mn + 3, gm.bmin);
+    std::copy(md.mx, md.mx + 3, gm.bmax);
+    gm.prelit = md.prelit;
+    std::lock_guard<std::mutex> lk(txdMutex);
+    loadTxdLocked(txd, mips);
+    for (auto& sm : md.subs) {
+      GpuSub g;
+      g.first = sm.firstIndex;
+      g.count = sm.indexCount;
+      const GpuTex* t = sm.texture.empty() ? nullptr : findTextureLocked(txd, sm.texture);
+      g.tex = t ? t->tex : white;
+      g.sampler = t ? t->sampler : 0;
+      g.alphaTest = t && t->alpha;
+      g.blend = sm.color[3] < 250;
+      for (int k = 0; k < 4; k++) g.color[k] = sm.color[k] / 255.f;
+      if (veh) {
+        // Vehicle material colour keys: paint slots get the car's colours, light keys render white.
+        int r = sm.color[0], gg = sm.color[1], b = sm.color[2];
+        auto is = [&](int R, int G, int B) { return r == R && gg == G && b == B; };
+        if (is(60, 255, 0) || is(0, 255, 255)) g.role = 1;
+        else if (is(255, 0, 175) || is(255, 0, 255)) g.role = 2;
+        else if (is(255, 175, 0) || is(0, 255, 200) || is(185, 255, 0) || is(255, 60, 0))
+          g.color[0] = g.color[1] = g.color[2] = 1;
+      }
+      gm.subs.push_back(g);
+    }
+    if (mdOut) *mdOut = std::move(md);
+    gm.state = 1;
+    return true;
+  }
+
+  void loadModel(int defId) {
+    GpuModel& gm = models[defId];
+    if (gm.state != 0) return;
+    gm.state = 2;
+    auto d = world.defs.find(defId);
+    if (d == world.defs.end()) return;
+    uint32_t req = gm.requestedFrame;
+    if (buildModel(d->second.model, d->second.txd, gm, needMips)) loadedModels++;
+    gm.requestedFrame = req;
+  }
+
+  bool childrenReady(const sa::Instance& lod) {
+    for (int c : lod.children) {
+      const sa::Instance& ch = world.instances[c];
+      auto it = models.find(ch.defId);
+      if (it == models.end() || it->second.state == 0 || it->second.state == 3) {
+        if (world.timeVisible(world.defs[ch.defId])) return false;
+      }
+    }
+    return true;
+  }
+
+  struct Visible {
+    int inst;
+    float dist;
+  };
+
+  // Decides what to draw this frame and which models still need loading.
+  void cull(float aspect, std::vector<Visible>& out, std::vector<std::pair<float, int>>& pending) {
+    frameNo++;
+    out.clear();
+    pending.clear();
+    Mat4 view = cam.view();
+    float ty = std::tan(cam.fovy * 0.5f), tx = ty * aspect;
+    float lx = 1 / std::sqrt(1 + tx * tx), ly = 1 / std::sqrt(1 + ty * ty);
+    for (int i = 0; i < (int)world.instances.size(); i++) {
+      const sa::Instance& in = world.instances[i];
+      float dx = in.pos[0] - cam.pos[0], dy = in.pos[1] - cam.pos[1], dz = in.pos[2] - cam.pos[2];
+      float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+      if (dist > in.drawDist * drawScale) continue;
+      const sa::ObjDef& def = world.defs[in.defId];
+      if (!world.timeVisible(def)) continue;
+      if (in.isLod && dist < in.lodHideDist * drawScale && childrenReady(in)) continue;
+      GpuModel& gm = models[in.defId];
+      if (gm.state == 0) {
+        if (gm.requestedFrame != frameNo) {
+          gm.requestedFrame = frameNo;
+          pending.push_back({dist, in.defId});
+        }
+        continue;
+      }
+      if (gm.state != 1) continue;
+      // Sphere vs frustum, in view space.
+      float c[3];
+      for (int k = 0; k < 3; k++)
+        c[k] = in.pos[k] + in.rot[k] * gm.center[0] + in.rot[3 + k] * gm.center[1] + in.rot[6 + k] * gm.center[2];
+      float vx = view.m[0] * c[0] + view.m[4] * c[1] + view.m[8] * c[2] + view.m[12];
+      float vy = view.m[1] * c[0] + view.m[5] * c[1] + view.m[9] * c[2] + view.m[13];
+      float vz = view.m[2] * c[0] + view.m[6] * c[1] + view.m[10] * c[2] + view.m[14];
+      float r = gm.radius;
+      if (-vz + r < cam.nearZ || -vz - r > cam.farZ) continue;
+      if ((-vx - tx * vz) * lx < -r || (vx - tx * vz) * lx < -r) continue;
+      if ((-vy - ty * vz) * ly < -r || (vy - ty * vz) * ly < -r) continue;
+      out.push_back({i, dist});
+    }
+    std::sort(pending.begin(), pending.end());
+  }
+
+  void loadPending(std::vector<std::pair<float, int>>& pending, double budgetMs) {
+    auto t0 = Clock::now();
+    for (auto& p : pending) {
+      loadModel(p.second);
+      if (budgetMs > 0 && std::chrono::duration<double, std::milli>(Clock::now() - t0).count() > budgetMs) break;
+    }
+  }
+
+  // Encodes one frame into the given pass. Returns the number of models still waiting to load.
+  void encode(id<MTLCommandBuffer> cb, MTLRenderPassDescriptor* rp, float aspect, double loadBudgetMs) {
+    if (inMenu) {
+      encodeMenu(cb, rp);
+      return;
+    }
+    auto stamp = Clock::now();
+    auto lap = [&](int slot) {
+      auto n = Clock::now();
+      prof[slot] = std::chrono::duration<double, std::milli>(n - stamp).count();
+      stamp = n;
+    };
+    std::vector<Visible> vis;
+    std::vector<std::pair<float, int>> pending;
+    cull(aspect, vis, pending);
+    if (walkMode)
+      for (auto& kv : parked) {
+        GpuModel& gm = models[kv.second.id];
+        if (gm.state != 0 || gm.requestedFrame == frameNo) continue;
+        gm.requestedFrame = frameNo;
+        float dx = kv.second.pos[0] - cam.pos[0], dy = kv.second.pos[1] - cam.pos[1];
+        pending.push_back({std::sqrt(dx * dx + dy * dy), kv.second.id});
+      }
+    std::sort(pending.begin(), pending.end());
+    lap(1);
+    if (async) pumpStreaming(pending);
+    else loadPending(pending, loadBudgetMs);
+    lap(2);
+    lastPending = (int)pending.size();
+    lastVisible = (int)vis.size();
+
+    if (!needMips.empty()) {
+      id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+      for (auto& t : needMips) [bl generateMipmapsForTexture:t];
+      [bl endEncoding];
+      needMips.clear();
+    }
+
+    lap(3);
+    FrameU fu;
+    fu.viewProj = mul(cam.proj(aspect), cam.view());
+    for (int k = 0; k < 3; k++) fu.camPos[k] = cam.pos[k];
+    fu.camPos[3] = 1;
+    atmosphere.evaluate(clockHours, atmos);
+    world.hour = ((int)std::floor(clockHours)) % 24;
+    for (int k = 0; k < 3; k++) {
+      fu.fogColor[k] = atmos.horizon[k];
+      fu.skyTop[k] = atmos.skyTop[k];
+      fu.skyHorizon[k] = atmos.horizon[k];
+      fu.lightScale[k] = atmos.lightScale[k];
+      fu.sunDir[k] = atmos.sunDir[k];
+      fu.waterCol[k] = atmos.water[k];
+    }
+    fu.fogColor[3] = fu.skyTop[3] = fu.skyHorizon[3] = fu.sunDir[3] = 1;
+    for (int k = 0; k < 3; k++) fu.lightScale[k] *= brightness;
+    fu.lightScale[3] = atmos.day;
+    fu.waterCol[3] = std::clamp(atmos.water[3], 0.6f, 0.95f);
+    fu.fogRange[0] = cam.farZ * 0.35f, fu.fogRange[1] = cam.farZ * 0.95f;
+    fu.fogRange[2] = (float)std::fmod(timeSeconds, 3600.0), fu.fogRange[3] = clockHours;
+    {
+      float fw[3], rt[3], up[3];
+      cam.basis(fw, rt, up);
+      float ty = std::tan(cam.fovy * 0.5f), tx = ty * aspect;
+      for (int k = 0; k < 3; k++) {
+        fu.camFwd[k] = fw[k];
+        fu.camRight[k] = rt[k] * tx;
+        fu.camUp[k] = up[k] * ty;
+      }
+      fu.camFwd[3] = fu.camRight[3] = fu.camUp[3] = 0;
+    }
+
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.depthAttachment.loadAction = MTLLoadActionClear;
+    rp.depthAttachment.clearDepth = 0.0;
+    rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+
+    [enc setRenderPipelineState:skyPso];
+    [enc setDepthStencilState:depthOff];
+    [enc setFragmentBytes:&fu length:sizeof fu atIndex:1];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+
+    [enc setCullMode:MTLCullModeNone];
+    [enc setVertexBytes:&fu length:sizeof fu atIndex:1];
+    [enc setFragmentBytes:&fu length:sizeof fu atIndex:1];
+    int draws = 0;
+    struct Deferred {
+      int inst;
+      size_t sub;
+      float dist;
+    };
+    std::vector<Deferred> blended;
+
+    auto modelMatrix = [&](const sa::Instance& in) {
+      Mat4 m = {{in.rot[0], in.rot[1], in.rot[2], 0, in.rot[3], in.rot[4], in.rot[5], 0, in.rot[6], in.rot[7],
+                 in.rot[8], 0, in.pos[0], in.pos[1], in.pos[2], 1}};
+      return m;
+    };
+    auto drawSub = [&](const GpuModel& gm, const GpuSub& s, DrawU& du, bool blend) {
+      std::copy(s.color, s.color + 4, du.matColor);
+      du.flags[0] = gm.prelit;
+      du.flags[1] = (!blend && s.alphaTest) ? 1 : 0;
+      [enc setVertexBytes:&du length:sizeof du atIndex:2];
+      [enc setFragmentBytes:&du length:sizeof du atIndex:2];
+      [enc setFragmentTexture:s.tex atIndex:0];
+      [enc setFragmentSamplerState:samplers[s.sampler] atIndex:0];
+      [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                      indexCount:s.count
+                       indexType:MTLIndexTypeUInt32
+                     indexBuffer:gm.ib
+               indexBufferOffset:(NSUInteger)s.first * 4];
+      draws++;
+    };
+
+    [enc setRenderPipelineState:opaquePso];
+    [enc setDepthStencilState:depthWrite];
+    for (auto& v : vis) {
+      const sa::Instance& in = world.instances[v.inst];
+      GpuModel& gm = models[in.defId];
+      DrawU du;
+      du.model = modelMatrix(in);
+      du.flags[2] = du.flags[3] = 0;
+      [enc setVertexBuffer:gm.vb offset:0 atIndex:0];
+      for (size_t s = 0; s < gm.subs.size(); s++) {
+        if (gm.subs[s].blend) {
+          blended.push_back({v.inst, s, v.dist});
+          continue;
+        }
+        drawSub(gm, gm.subs[s], du, false);
+      }
+    }
+
+    // Characters: ped models face +Y, so rotate local +Y onto the heading.
+    std::vector<std::pair<sa::V3, bool>> shadows;  // feet position, grounded
+    auto drawChar = [&](const CharInstance& ci, const sa::V3& pos, float heading) {
+      if (!ci.tpl) return;
+      float a = heading - 1.5707963f, c = std::cos(a), s = std::sin(a);
+      DrawU du;
+      du.model = {{c, s, 0, 0, -s, c, 0, 0, 0, 0, 1, 0, pos.x, pos.y, pos.z - ci.minZ, 1}};
+      du.flags[2] = du.flags[3] = 0;
+      for (size_t i = 0; i < ci.tpl->parts.size(); i++) {
+        const GpuModel& gm = ci.tpl->parts[i]->gpu;
+        [enc setVertexBuffer:ci.vb[i][ci.ring] offset:0 atIndex:0];
+        for (auto& sub : gm.subs) drawSub(gm, sub, du, false);
+      }
+    };
+    if (walkMode && playerChar.tpl) {
+      drawChar(playerChar, player.pos, player.heading);
+      shadows.push_back({player.pos, player.grounded});
+    }
+    if (walkMode) {
+      float fw[3];
+      cam.forward(fw);
+      for (auto& pp : peds) {
+        const sa::V3& q = pp->body.pos;
+        float dx = q.x - cam.pos[0], dy = q.y - cam.pos[1], dz = q.z - cam.pos[2];
+        if (dx * fw[0] + dy * fw[1] + dz * fw[2] < -3.f) continue;  // behind the camera
+        drawChar(pp->ch, q, pp->body.heading);
+        if (dx * dx + dy * dy < 50.f * 50.f) shadows.push_back({q, true});
+      }
+    }
+    // Parked cars.
+    struct CarBlend {
+      const ParkedCar* car;
+      size_t sub;
+      float dist;
+    };
+    std::vector<CarBlend> carBlended;
+    auto carMatrix = [](const ParkedCar& pc) {
+      float c = std::cos(pc.angle), s = std::sin(pc.angle);
+      Mat4 m = {{c, s, 0, 0, -s, c, 0, 0, 0, 0, 1, 0, pc.pos[0], pc.pos[1], pc.pos[2], 1}};
+      return m;
+    };
+    auto drawCarSub = [&](const ParkedCar& pc, const GpuModel& gm, const GpuSub& sub, bool blend) {
+      DrawU du;
+      du.model = carMatrix(pc);
+      du.flags[2] = 1, du.flags[3] = 0;  // vehicle paint shading
+      GpuSub tinted = sub;
+      if (sub.role) std::copy(pc.col[sub.role - 1], pc.col[sub.role - 1] + 3, tinted.color);
+      drawSub(gm, tinted, du, blend);
+    };
+    if (walkMode)
+      for (auto& kv : parked) {
+        ParkedCar& pc = kv.second;
+        GpuModel& gm = models[pc.id];
+        if (gm.state != 1) continue;
+        if (!pc.placed) settleCar(pc, gm);
+        float dx = pc.pos[0] - cam.pos[0], dy = pc.pos[1] - cam.pos[1];
+        float dist = std::sqrt(dx * dx + dy * dy);
+        float fw[3];
+        cam.forward(fw);
+        if (dx * fw[0] + dy * fw[1] < -6.f) continue;
+        [enc setVertexBuffer:gm.vb offset:0 atIndex:0];
+        for (size_t si = 0; si < gm.subs.size(); si++) {
+          if (gm.subs[si].blend) carBlended.push_back({&pc, si, dist});
+          else drawCarSub(pc, gm, gm.subs[si], false);
+        }
+      }
+
+    lap(5);
+    buildGrass();
+    lap(4);
+    if (grassIndexCount) {
+      DrawU du;
+      du.model = {{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};
+      float tint[4] = {0.78f, 0.92f, 0.62f, 1.f};
+      std::copy(tint, tint + 4, du.matColor);
+      du.flags[0] = 1, du.flags[1] = 1, du.flags[2] = du.flags[3] = 0;  // prelit: vertex colour carries the shade
+      [enc setRenderPipelineState:opaquePso];
+      [enc setDepthStencilState:depthWrite];
+      [enc setVertexBuffer:grassVB[grassRing] offset:0 atIndex:0];
+      [enc setVertexBytes:&du length:sizeof du atIndex:2];
+      [enc setFragmentBytes:&du length:sizeof du atIndex:2];
+      [enc setFragmentTexture:grassTex atIndex:0];
+      [enc setFragmentSamplerState:samplers[grassSampler] atIndex:0];
+      [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                      indexCount:grassIndexCount
+                       indexType:MTLIndexTypeUInt32
+                     indexBuffer:grassIB[grassRing]
+               indexBufferOffset:0];
+      draws++;
+    }
+    [enc setRenderPipelineState:waterPso];
+    [enc setDepthStencilState:depthRead];
+    if (waterIndexCount) {
+      DrawU du;
+      du.model = {{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};
+      float wc[4] = {0.20f, 0.36f, 0.42f, 0.80f};
+      std::copy(wc, wc + 4, du.matColor);
+      du.flags[0] = 1, du.flags[1] = 0, du.flags[2] = du.flags[3] = 0;
+      [enc setVertexBuffer:waterVB offset:0 atIndex:0];
+      [enc setVertexBytes:&du length:sizeof du atIndex:2];
+      [enc setFragmentBytes:&du length:sizeof du atIndex:2];
+      [enc setFragmentTexture:white atIndex:0];
+      [enc setFragmentSamplerState:samplers[0] atIndex:0];
+      [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                      indexCount:waterIndexCount
+                       indexType:MTLIndexTypeUInt32
+                     indexBuffer:waterIB
+               indexBufferOffset:0];
+      draws++;
+    }
+    for (auto& sh : shadows) {
+      // Blob shadow on the ground below a character; fades and shrinks with height above the ground.
+      const sa::V3& cp = sh.first;
+      float gz = cp.z;
+      if (!sh.second) {
+        sa::Hit g = collision.raycast({cp.x, cp.y, cp.z + 0.3f}, {cp.x, cp.y, cp.z - 30.f});
+        gz = g.hit ? cp.z + 0.3f - g.t * 30.3f : cp.z - 30.f;
+      }
+      float height = std::max(0.f, cp.z - gz);
+      float rad = 0.9f * (1.f - std::min(height, 8.f) * 0.05f);
+      float alpha = (0.28f + 0.42f * atmos.day) * (1.f - std::min(height, 8.f) / 10.f);
+      sa::Vertex q[4];
+      for (int i = 0; i < 4; i++) {
+        float sx = (i & 1) ? 1.f : -1.f, sy = (i & 2) ? 1.f : -1.f;
+        q[i] = sa::Vertex{cp.x + sx * rad, cp.y + sy * rad, gz + 0.06f, 0, 0, 1,
+                          (i & 1) ? 1.f : 0.f, (i & 2) ? 1.f : 0.f, 255, 255, 255, 255};
+      }
+      DrawU du;
+      du.model = {{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};
+      du.matColor[0] = du.matColor[1] = du.matColor[2] = 0, du.matColor[3] = alpha;
+      du.flags[0] = du.flags[1] = du.flags[2] = du.flags[3] = 0;
+      [enc setRenderPipelineState:shadowPso];
+      [enc setVertexBytes:q length:sizeof q atIndex:0];
+      [enc setVertexBytes:&du length:sizeof du atIndex:2];
+      [enc setFragmentBytes:&du length:sizeof du atIndex:2];
+      [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+      draws++;
+    }
+    [enc setRenderPipelineState:blendPso];
+    std::sort(blended.begin(), blended.end(), [](const Deferred& a, const Deferred& b) { return a.dist > b.dist; });
+    for (auto& b : blended) {
+      const sa::Instance& in = world.instances[b.inst];
+      GpuModel& gm = models[in.defId];
+      DrawU du;
+      du.model = modelMatrix(in);
+      du.flags[2] = du.flags[3] = 0;
+      [enc setVertexBuffer:gm.vb offset:0 atIndex:0];
+      drawSub(gm, gm.subs[b.sub], du, true);
+    }
+    std::sort(carBlended.begin(), carBlended.end(), [](const CarBlend& a, const CarBlend& b) { return a.dist > b.dist; });
+    for (auto& b : carBlended) {
+      const GpuModel& gm = models[b.car->id];
+      [enc setVertexBuffer:gm.vb offset:0 atIndex:0];
+      drawCarSub(*b.car, gm, gm.subs[b.sub], true);
+    }
+    lap(5);
+    if (hudOn)
+      drawHud(enc, (float)rp.colorAttachments[0].texture.width, (float)rp.colorAttachments[0].texture.height);
+    lap(6);
+    [enc endEncoding];
+    lastDraws = draws;
+  }
+};
+
+// ---------------------------------------------------------------- gameplay glue
+
+// Drops the player onto the highest walkable surface at (x, y).
+static void placePlayer(Renderer& r, float x, float y) {
+  sa::Hit h = r.collision.raycast({x, y, 1200}, {x, y, -100});
+  float z = h.hit ? 1200 - h.t * 1300 + 0.05f : 20;
+  r.player.pos = {x, y, z};
+  r.player.vel = {};
+  r.player.grounded = false;
+}
+
+// Third-person camera orbiting the player, pulled in when a wall is in the way.
+static void followCamera(Renderer& r) {
+  Camera& c = r.cam;
+  float f[3];
+  c.forward(f);
+  sa::V3 target{r.player.pos.x, r.player.pos.y, r.player.pos.z + 1.55f};
+  float dist = 4.6f;
+  sa::V3 want{target.x - f[0] * dist, target.y - f[1] * dist, target.z - f[2] * dist};
+  sa::Hit h = r.collision.raycast(target, want);
+  float t = h.hit ? std::max(0.08f, h.t - 0.25f / dist) : 1.0f;
+  c.pos[0] = target.x + (want.x - target.x) * t;
+  c.pos[1] = target.y + (want.y - target.y) * t;
+  c.pos[2] = target.z + (want.z - target.z) * t;
+}
+
+static void tickClock(Renderer& r, float dt) {
+  r.timeSeconds += dt;
+  if (r.clockRunning) r.clockHours = std::fmod(r.clockHours + dt / 60.0f, 24.0f);
+}
+
+static void stepGame(Renderer& r, const sa::PlayerInput& in, float dt) {
+  auto t0 = Clock::now();
+  struct Stop {
+    Renderer& r;
+    Clock::time_point t0;
+    ~Stop() { r.prof[0] = std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
+  } stop{r, t0};
+  tickClock(r, dt);
+  if (!r.walkMode) return;
+  auto ms = [](Clock::time_point a) { return std::chrono::duration<double, std::milli>(Clock::now() - a).count(); };
+  auto ta = Clock::now();
+  r.player.update(r.collision, in, dt);
+  r.pushOutOfCars(r.player.pos, 0.35f);
+  r.updateCharacter(dt);
+  r.stepProf[0] = ms(ta), ta = Clock::now();
+  r.updateZone(dt);
+  r.updateParkedCars(dt);
+  r.stepProf[1] = ms(ta), ta = Clock::now();
+  r.updatePeds(dt);
+  r.stepProf[2] = ms(ta);
+  r.updateGrass(220);
+  if (r.player.pos.z < -60) placePlayer(r, 2495, -1687);
+  followCamera(r);
+}
+
+// ---------------------------------------------------------------- helpers
+
+static std::string exeDir() {
+  char buf[4096];
+  uint32_t n = sizeof buf;
+  if (_NSGetExecutablePath(buf, &n) != 0) return ".";
+  std::string p = [[@(buf) stringByResolvingSymlinksInPath] UTF8String];
+  return p.substr(0, p.find_last_of('/'));
+}
+
+static std::string findDataDir(const std::string& start) {
+  std::string dir = start;
+  for (int i = 0; i < 8; i++) {
+    for (const char* name : {"GTA San Andreas", "data/GTA San Andreas", "game"}) {
+      std::string c = dir + "/" + name;
+      if (!sa::resolvePath(c, "models/gta3.img").empty()) return c;
+    }
+    size_t s = dir.find_last_of('/');
+    if (s == std::string::npos || s == 0) break;
+    dir = dir.substr(0, s);
+  }
+  return "";
+}
+
+struct Spot {
+  float x, y, z, yaw, pitch;  // fly camera
+  float wx, wy;               // walking spawn
+};
+static const Spot kSpots[] = {
+    {2440, -1665, 45, 0.0f, -0.25f, 2495, -1687},     // Grove Street, Los Santos
+    {1480, -1700, 160, 0.5f, -0.35f, 1480, -1740},    // Downtown Los Santos (Pershing Square)
+    {-2250, 700, 260, -0.4f, -0.45f, -2027, 640},     // San Fierro
+    {2030, 1100, 110, 1.57f, -0.30f, 2040, 1160},     // Las Venturas strip
+    {-2300, -1650, 600, 0.3f, -0.35f, -2320, -1630},  // Mount Chiliad
+};
+
+static void teleport(Camera& c, int slot) {
+  if (slot < 0 || slot >= (int)(sizeof kSpots / sizeof kSpots[0])) return;
+  const Spot& s = kSpots[slot];
+  c.pos[0] = s.x, c.pos[1] = s.y, c.pos[2] = s.z;
+  c.yaw = s.yaw, c.pitch = s.pitch;
+}
+
+static void teleportAny(Renderer& r, int slot) {
+  if (slot < 0 || slot >= (int)(sizeof kSpots / sizeof kSpots[0])) return;
+  if (r.walkMode) {
+    placePlayer(r, kSpots[slot].wx, kSpots[slot].wy);
+    r.cam.pitch = -0.2f;
+    followCamera(r);
+  } else {
+    teleport(r.cam, slot);
+  }
+}
+
+static bool writePng(const std::string& path, const uint8_t* bgra, int w, int h) {
+  CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+  CGContextRef ctx = CGBitmapContextCreate((void*)bgra, w, h, 8, (size_t)w * 4, cs,
+                                           kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+  CGImageRef img = CGBitmapContextCreateImage(ctx);
+  CFURLRef url = (__bridge CFURLRef)[NSURL fileURLWithPath:@(path.c_str())];
+  CGImageDestinationRef dst = CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1, nullptr);
+  bool ok = false;
+  if (dst) {
+    CGImageDestinationAddImage(dst, img, nullptr);
+    ok = CGImageDestinationFinalize(dst);
+    CFRelease(dst);
+  }
+  CGImageRelease(img);
+  CGContextRelease(ctx);
+  CGColorSpaceRelease(cs);
+  return ok;
+}
+
+// Renders one fully-streamed frame offscreen and saves it as PNG (used for automated checks).
+static float gSnapFwd = 0, gSnapStrafe = 0;
+static int gSnapSteps = 120;
+static bool gSnapSprint = false, gSnapWalk = false;
+static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
+  MTLTextureDescriptor* cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                width:w
+                                                                               height:h
+                                                                            mipmapped:NO];
+  cd.usage = MTLTextureUsageRenderTarget;
+  cd.storageMode = MTLStorageModeShared;
+  id<MTLTexture> color = [r.device newTextureWithDescriptor:cd];
+  MTLTextureDescriptor* dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                width:w
+                                                                               height:h
+                                                                            mipmapped:NO];
+  dd.usage = MTLTextureUsageRenderTarget;
+  dd.storageMode = MTLStorageModePrivate;
+  id<MTLTexture> depth = [r.device newTextureWithDescriptor:dd];
+  float aspect = (float)w / h;
+  if (r.walkMode) {
+    sa::PlayerInput idle;
+    idle.camYaw = r.cam.yaw;
+    r.populateNow = true;
+    for (int i = 0; i < gSnapSteps; i++) {
+      idle.camYaw = r.cam.yaw;
+      if (i >= 120) idle.forward = gSnapFwd, idle.strafe = gSnapStrafe, idle.sprint = gSnapSprint, idle.walk = gSnapWalk;
+      stepGame(r, idle, 1 / 60.f);
+      if (i == 1) {  // load the parked cars' models before the peds start walking about
+        for (auto& kv : r.parked) r.loadModel(kv.second.id);
+      }
+    }
+  }
+  auto t0 = Clock::now();
+  // Stream until nothing visible is missing.
+  for (int pass = 0; pass < 20; pass++) {
+    std::vector<Renderer::Visible> vis;
+    std::vector<std::pair<float, int>> pending;
+    r.cull(aspect, vis, pending);
+    if (pending.empty()) break;
+    r.loadPending(pending, 0);
+  }
+  double loadMs = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+  rp.colorAttachments[0].texture = color;
+  rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+  rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+  rp.depthAttachment.texture = depth;
+  id<MTLCommandBuffer> cb = [r.queue commandBuffer];
+  auto t1 = Clock::now();
+  r.encode(cb, rp, aspect, 0);
+  [cb commit];
+  [cb waitUntilCompleted];
+  double frameMs = std::chrono::duration<double, std::milli>(Clock::now() - t1).count();
+  std::vector<uint8_t> px((size_t)w * h * 4);
+  [color getBytes:px.data() bytesPerRow:(NSUInteger)w * 4 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+  bool ok = writePng(out, px.data(), w, h);
+  {
+    int cars = 0;
+    for (auto& kv : r.parked) cars += kv.second.placed;
+    std::fprintf(stderr, "population: %zu peds, %d parked cars, player %s, zone \"%s\"\n", r.peds.size(), cars,
+                 r.playerIsCJ ? "CJ" : "fam1", r.zoneText.c_str());
+  }
+  std::fprintf(stderr, "snapshot %s: %d instances, %d draws, %d models loaded (%.0f ms load, %.1f ms frame)\n",
+               ok ? "saved" : "FAILED", r.lastVisible, r.lastDraws, r.loadedModels, loadMs, frameMs);
+  return ok ? 0 : 1;
+}
+
+// ---------------------------------------------------------------- interactive app
+
+@interface SAView : MTKView
+@property(nonatomic) Renderer* renderer;
+@end
+
+@interface SADelegate : NSObject <NSApplicationDelegate, MTKViewDelegate, NSWindowDelegate>
+@property(nonatomic, strong) NSWindow* window;
+@property(nonatomic, strong) SAView* view;
+@property(nonatomic) Renderer* renderer;
+@end
+
+static std::set<unsigned short> gKeys;
+static bool gShift = false, gAlt = false, gCaptured = false;
+
+static void setCapture(bool on) {
+  if (on == gCaptured) return;
+  gCaptured = on;
+  CGAssociateMouseAndMouseCursorPosition(on ? false : true);
+  if (on) [NSCursor hide];
+  else [NSCursor unhide];
+}
+
+@implementation SAView
+- (BOOL)acceptsFirstResponder {
+  return YES;
+}
+- (void)keyDown:(NSEvent*)e {
+  unsigned short k = e.keyCode;
+  Renderer& r = *self.renderer;
+  if (r.inMenu) {
+    r.menuKey(k);
+    return;
+  }
+  if (k == 53) {  // Esc: pause menu, as in the original
+    setCapture(false);
+    gKeys.clear();
+    r.openMenu(Renderer::Page::Pause);
+    return;
+  }
+  if (!e.isARepeat) {
+    static const unsigned short digits[] = {18, 19, 20, 21, 23};  // 1..5
+    for (int i = 0; i < 5; i++)
+      if (k == digits[i]) teleportAny(r, i);
+    if (k == 33) r.drawScale = std::max(0.4f, r.drawScale - 0.2f);  // [
+    if (k == 30) r.drawScale = std::min(3.0f, r.drawScale + 0.2f);  // ]
+    if (k == 47) r.clockHours = std::fmod(r.clockHours + 1.0f, 24.0f);   // .  +1 hour
+    if (k == 43) r.clockHours = std::fmod(r.clockHours + 23.0f, 24.0f);  // ,  -1 hour
+    if (k == 17) r.clockRunning = !r.clockRunning;                       // T  freeze / resume time
+    if (k == 4) r.hudOn = !r.hudOn;                                      // H  show / hide HUD
+    if (k == 5) r.grassOn = !r.grassOn;                                  // G  grass on / off
+    if (k == 35) r.pedsOn = !r.pedsOn;                                   // P  pedestrians on / off
+    if (k == 9) r.carsOn = !r.carsOn;                                    // V  parked cars on / off
+    if (k == 3) {                                                     // F: walk <-> fly
+      r.walkMode = !r.walkMode;
+      if (r.walkMode) {
+        placePlayer(r, r.cam.pos[0], r.cam.pos[1]);
+        r.cam.pitch = -0.2f;
+      }
+    }
+  }
+  gKeys.insert(k);
+}
+- (void)keyUp:(NSEvent*)e {
+  gKeys.erase(e.keyCode);
+}
+- (void)flagsChanged:(NSEvent*)e {
+  gShift = (e.modifierFlags & NSEventModifierFlagShift) != 0;
+  gAlt = (e.modifierFlags & NSEventModifierFlagOption) != 0;
+}
+- (void)menuPointer:(NSEvent*)e {
+  NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
+  double sc = self.drawableSize.width / std::max(1.0, self.bounds.size.width);
+  self.renderer->mouseX = (float)(p.x * sc);
+  self.renderer->mouseY = (float)((self.bounds.size.height - p.y) * sc);
+}
+- (void)mouseDown:(NSEvent*)e {
+  Renderer& r = *self.renderer;
+  if (r.inMenu) {
+    [self menuPointer:e];
+    r.menuClick();
+    return;
+  }
+  setCapture(true);
+}
+- (void)scrollWheel:(NSEvent*)e {
+  Renderer& r = *self.renderer;
+  if (r.inMenu && r.page == Renderer::Page::Map)
+    r.mapZoom = std::clamp(r.mapZoom * (e.scrollingDeltaY > 0 ? 1.1f : 1 / 1.1f), 1.f, 6.f);
+}
+- (void)look:(NSEvent*)e {
+  if (!gCaptured) return;
+  Camera& c = self.renderer->cam;
+  c.yaw -= (float)e.deltaX * 0.0025f;
+  float lo = self.renderer->walkMode ? -1.2f : -1.55f, hi = self.renderer->walkMode ? 0.9f : 1.55f;
+  c.pitch = std::clamp(c.pitch - (float)e.deltaY * 0.0025f, lo, hi);
+}
+- (void)mouseMoved:(NSEvent*)e {
+  if (self.renderer->inMenu) {
+    [self menuPointer:e];
+    self.renderer->menuHover();
+    return;
+  }
+  [self look:e];
+}
+- (void)mouseDragged:(NSEvent*)e {
+  [self look:e];
+}
+@end
+
+@implementation SADelegate {
+  Clock::time_point _last, _titleAt;
+  int _frames;
+  double _worstMs;
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification*)n {
+  NSRect frame = NSMakeRect(0, 0, 1600, 900);
+  self.window = [[NSWindow alloc]
+      initWithContentRect:frame
+                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable |
+                          NSWindowStyleMaskMiniaturizable
+                  backing:NSBackingStoreBuffered
+                    defer:NO];
+  self.window.title = @"SA Native";
+  self.window.delegate = self;
+  self.window.acceptsMouseMovedEvents = YES;
+  self.view = [[SAView alloc] initWithFrame:frame device:self.renderer->device];
+  self.view.renderer = self.renderer;
+  self.view.colorPixelFormat = MTLPixelFormatBGRA8Unorm;
+  self.view.depthStencilPixelFormat = MTLPixelFormatDepth32Float;
+  self.view.clearDepth = 0.0;
+  self.view.preferredFramesPerSecond = 60;
+  self.view.delegate = self;
+  self.window.contentView = self.view;
+  [self.window center];
+  [self.window makeKeyAndOrderFront:nil];
+  [self.window makeFirstResponder:self.view];
+  [NSApp activateIgnoringOtherApps:YES];
+  _last = _titleAt = Clock::now();
+  _frames = 0;
+  _worstMs = 0;
+}
+
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication*)a {
+  return YES;
+}
+- (void)windowDidResignKey:(NSNotification*)n {
+  setCapture(false);
+  gKeys.clear();
+}
+- (void)mtkView:(MTKView*)v drawableSizeWillChange:(CGSize)size {
+}
+
+- (void)drawInMTKView:(MTKView*)v {
+  auto now = Clock::now();
+  float dt = std::min(0.1f, std::chrono::duration<float>(now - _last).count());
+  _worstMs = std::max(_worstMs, dt * 1000.0);
+  _last = now;
+  Renderer& r = *self.renderer;
+  Camera& c = r.cam;
+  auto has = [](unsigned short k) { return gKeys.count(k) > 0; };
+  NSInteger fps = r.frameLimit ? 60 : 120;
+  if (v.preferredFramesPerSecond != fps) v.preferredFramesPerSecond = fps;
+  if (r.wantQuit) {
+    [NSApp terminate:nil];
+    return;
+  }
+  if (r.wantCapture) {
+    r.wantCapture = false;
+    gKeys.clear();
+    setCapture(true);
+  }
+  if (r.inMenu) {
+    r.tickMenu(dt);
+  } else if (r.walkMode) {
+    sa::PlayerInput in;
+    in.forward = (has(13) || has(126) ? 1.f : 0.f) - (has(1) || has(125) ? 1.f : 0.f);
+    in.strafe = (has(2) || has(124) ? 1.f : 0.f) - (has(0) || has(123) ? 1.f : 0.f);
+    in.camYaw = c.yaw;
+    in.sprint = gShift;
+    in.walk = gAlt;
+    in.jump = has(49);
+    stepGame(r, in, dt);
+  } else {
+    tickClock(r, dt);
+    float f[3], rt[3], up[3];
+    c.basis(f, rt, up);
+    float speed = (gShift ? 180.f : 35.f) * dt, mv[3] = {0, 0, 0};
+    for (int k = 0; k < 3; k++) {
+      if (has(13) || has(126)) mv[k] += f[k];  // W / Up
+      if (has(1) || has(125)) mv[k] -= f[k];   // S / Down
+      if (has(2) || has(124)) mv[k] += rt[k];  // D / Right
+      if (has(0) || has(123)) mv[k] -= rt[k];  // A / Left
+    }
+    if (has(14) || has(49)) mv[2] += 1;  // E / Space
+    if (has(12) || has(8)) mv[2] -= 1;   // Q / C
+    for (int k = 0; k < 3; k++) c.pos[k] += mv[k] * speed;
+  }
+
+  MTLRenderPassDescriptor* rp = v.currentRenderPassDescriptor;
+  id<CAMetalDrawable> drawable = v.currentDrawable;
+  if (!rp || !drawable) return;
+  id<MTLCommandBuffer> cb = [r.queue commandBuffer];
+  CGSize sz = v.drawableSize;
+  r.encode(cb, rp, (float)(sz.width / std::max(1.0, sz.height)), 0);
+  [cb presentDrawable:drawable];
+  [cb commit];
+
+  _frames++;
+  double since = std::chrono::duration<double>(now - _titleAt).count();
+  if (since > 0.5) {
+    self.window.title = [NSString
+        stringWithFormat:@"SA Native  |  %.0f fps (worst %.0f ms)  |  %s  |  pos %.0f %.0f %.0f  |  %d objects, %d "
+                         @"draws  |  %d streaming  |  %02d:%02d  |  F: walk/fly, 1-5: teleport, ,/. time, T: freeze time",
+                         _frames / since, _worstMs, r.walkMode ? "on foot" : "flying",
+                         r.walkMode ? r.player.pos.x : c.pos[0], r.walkMode ? r.player.pos.y : c.pos[1],
+                         r.walkMode ? r.player.pos.z : c.pos[2], r.lastVisible, r.lastDraws, r.lastPending, (int)r.clockHours,
+                         (int)((r.clockHours - std::floor(r.clockHours)) * 60)];
+    _frames = 0;
+    _worstMs = 0;
+    _titleAt = now;
+  }
+}
+@end
+
+// Plays a scripted run offscreen at a paced 60 Hz with background streaming and reports frame times.
+static int runBench(Renderer& r, int frames, int w, int h, const std::string& shot) {
+  MTLTextureDescriptor* cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                width:w
+                                                                               height:h
+                                                                            mipmapped:NO];
+  cd.usage = MTLTextureUsageRenderTarget;
+  cd.storageMode = MTLStorageModeShared;
+  id<MTLTexture> color = [r.device newTextureWithDescriptor:cd];
+  MTLTextureDescriptor* dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                width:w
+                                                                               height:h
+                                                                            mipmapped:NO];
+  dd.usage = MTLTextureUsageRenderTarget;
+  dd.storageMode = MTLStorageModePrivate;
+  id<MTLTexture> depth = [r.device newTextureWithDescriptor:dd];
+  r.startWorkers(3);
+  std::vector<double> cpu, gpu;
+  struct Spike { double ms; int frame, pending, visible, tufts; double prof[7]; double step[3]; };
+  std::vector<Spike> spikes;
+  const double period = 1000.0 / 60.0;
+  for (int i = 0; i < frames; i++) {
+    auto t0 = Clock::now();
+    @autoreleasepool {
+      if (r.walkMode) {
+        sa::PlayerInput in;
+        in.forward = 1;
+        in.sprint = true;
+        in.jump = (i % 150) == 75;
+        r.cam.yaw += 0.004f;  // slowly curve around the neighbourhood
+        in.camYaw = r.cam.yaw;
+        stepGame(r, in, 1 / 60.f);
+      } else {
+        float f[3];
+        r.cam.forward(f);
+        for (int k = 0; k < 3; k++) r.cam.pos[k] += f[k] * 80.f / 60.f;  // 80 m/s flight
+        r.cam.yaw += 0.002f;
+      }
+      MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+      rp.colorAttachments[0].texture = color;
+      rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+      rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+      rp.depthAttachment.texture = depth;
+      id<MTLCommandBuffer> cb = [r.queue commandBuffer];
+      r.encode(cb, rp, (float)w / h, 0);
+      [cb commit];
+      double c = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+      [cb waitUntilCompleted];
+      cpu.push_back(c);
+      gpu.push_back((cb.GPUEndTime - cb.GPUStartTime) * 1000.0);
+      Spike sp{std::max(c, gpu.back()), i, r.lastPending, r.lastVisible, (int)(r.grassIndexCount / 90), {0}, {0}};
+      for (int k = 0; k < 7; k++) sp.prof[k] = r.prof[k];
+      for (int k = 0; k < 3; k++) sp.step[k] = r.stepProf[k];
+      spikes.push_back(sp);
+    }
+    double spent = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    if (spent < period) std::this_thread::sleep_for(std::chrono::microseconds((long)((period - spent) * 1000)));
+  }
+  auto report = [](const char* name, std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    double sum = 0;
+    for (double x : v) sum += x;
+    int over = (int)std::count_if(v.begin(), v.end(), [](double x) { return x > 16.6; });
+    std::printf("%s ms: avg %.2f  p95 %.2f  p99 %.2f  max %.2f  frames over 16.6 ms: %d/%zu\n", name, sum / v.size(),
+                v[v.size() * 95 / 100], v[v.size() * 99 / 100], v.back(), over, v.size());
+  };
+  std::printf("bench (%s, %dx%d, %d frames):\n", r.walkMode ? "on foot" : "flying", w, h, frames);
+  report("cpu", cpu);
+  report("gpu", gpu);
+  std::sort(spikes.begin(), spikes.end(), [](const Spike& a, const Spike& b) { return a.ms > b.ms; });
+  for (int k = 0; k < 5 && k < (int)spikes.size(); k++)
+    std::printf("  slowest #%d: frame %d  %.2f ms  (streaming %d, visible %d, ~%d tufts)  stages ms: step %.2f cull %.2f "
+                "pump %.2f mips %.2f grass %.2f draw %.2f hud %.2f  [player %.2f cars %.2f peds %.2f]\n",
+                k + 1, spikes[k].frame, spikes[k].ms, spikes[k].pending, spikes[k].visible, spikes[k].tufts,
+                spikes[k].prof[0], spikes[k].prof[1], spikes[k].prof[2], spikes[k].prof[3], spikes[k].prof[4],
+                spikes[k].prof[5], spikes[k].prof[6], spikes[k].step[0], spikes[k].step[1], spikes[k].step[2]);
+  std::printf("end: player %.1f %.1f %.1f grounded=%d, %d models loaded\n", r.player.pos.x, r.player.pos.y,
+              r.player.pos.z, r.player.grounded, r.loadedModels);
+  if (!shot.empty()) {
+    std::vector<uint8_t> px((size_t)w * h * 4);
+    [color getBytes:px.data() bytesPerRow:(NSUInteger)w * 4 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+    writePng(shot, px.data(), w, h);
+  }
+  r.stopWorkers();
+  return 0;
+}
+
+int main(int argc, const char** argv) {
+  @autoreleasepool {
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    // Keep the process out of App Nap and timer coalescing so frames are paced evenly.
+    static id activity = [[NSProcessInfo processInfo]
+        beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
+                          reason:@"Real-time rendering"];
+    (void)activity;
+    std::string dataDir, snapshot;
+    int snapW = 1600, snapH = 900, spot = 0, bench = 0;
+    int mode = -1;  // -1 default, 0 fly, 1 walk
+    float playerX = 0, playerY = 0, yawArg = 0;
+    bool playerSet = false, yawSet = false, skipMenu = false;
+    std::string menuArg;
+    Renderer* r = new Renderer();
+    bool camSet = false;
+    for (int i = 1; i < argc; i++) {
+      std::string a = argv[i];
+      if (a == "--data" && i + 1 < argc) dataDir = argv[++i];
+      else if (a == "--snapshot" && i + 1 < argc) snapshot = argv[++i];
+      else if (a == "--spot" && i + 1 < argc) spot = std::atoi(argv[++i]) - 1;
+      else if (a == "--hour" && i + 1 < argc) r->clockHours = (float)std::atof(argv[++i]), r->clockRunning = false;
+      else if (a == "--nohud") r->hudOn = false;
+      else if (a == "--nograss") r->grassOn = false;
+      else if (a == "--nopeds") r->pedsOn = false;
+      else if (a == "--nocars") r->carsOn = false;
+      else if (a == "--menu" && i + 1 < argc) menuArg = argv[++i];
+      else if (a == "--nomenu") skipMenu = true;
+      else if (a == "--input" && i + 2 < argc) gSnapFwd = (float)std::atof(argv[++i]), gSnapStrafe = (float)std::atof(argv[++i]);
+      else if (a == "--steps" && i + 1 < argc) gSnapSteps = std::atoi(argv[++i]);
+      else if (a == "--sprint") gSnapSprint = true;
+      else if (a == "--walkslow") gSnapWalk = true;
+      else if (a == "--player" && i + 2 < argc) playerX = (float)std::atof(argv[++i]), playerY = (float)std::atof(argv[++i]), playerSet = true;
+      else if (a == "--yaw" && i + 1 < argc) yawArg = (float)std::atof(argv[++i]), yawSet = true;
+      else if (a == "--walk") mode = 1;
+      else if (a == "--fly") mode = 0;
+      else if (a == "--bench" && i + 1 < argc) bench = std::atoi(argv[++i]);
+      else if (a == "--cam" && i + 5 < argc) {
+        for (int k = 0; k < 3; k++) r->cam.pos[k] = (float)std::atof(argv[++i]);
+        r->cam.yaw = (float)std::atof(argv[++i]);
+        r->cam.pitch = (float)std::atof(argv[++i]);
+        camSet = true;
+      } else if (a == "--size" && i + 2 < argc) {
+        snapW = std::atoi(argv[++i]);
+        snapH = std::atoi(argv[++i]);
+      }
+    }
+    if (dataDir.empty()) dataDir = findDataDir(exeDir());
+    if (dataDir.empty()) {
+      std::fprintf(stderr, "Could not find the game folder. Pass --data \"/path/to/GTA San Andreas\".\n");
+      return 1;
+    }
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (!dev) {
+      std::fprintf(stderr, "No Metal device.\n");
+      return 1;
+    }
+    std::string err;
+    if (!r->init(dev, MTLPixelFormatBGRA8Unorm, dataDir, err)) {
+      std::fprintf(stderr, "init failed: %s\n", err.c_str());
+      return 1;
+    }
+    bool offscreen = !snapshot.empty() || bench > 0;
+    r->walkMode = mode == -1 ? !(offscreen && !bench) : mode == 1;
+    if (r->walkMode) {
+      r->cam.yaw = kSpots[spot].yaw;
+      teleportAny(*r, spot);
+      if (playerSet) placePlayer(*r, playerX, playerY);
+      if (yawSet) r->cam.yaw = yawArg;
+    } else if (!camSet) {
+      teleport(r->cam, spot);
+    }
+    if (bench) return runBench(*r, bench, snapW, snapH, snapshot);
+    if (!menuArg.empty()) {
+      static const std::pair<const char*, Renderer::Page> pages[] = {
+          {"title", Renderer::Page::Title},     {"main", Renderer::Page::Main},       {"pause", Renderer::Page::Pause},
+          {"start", Renderer::Page::StartGame}, {"options", Renderer::Page::Options}, {"display", Renderer::Page::Display},
+          {"controls", Renderer::Page::Controls}, {"map", Renderer::Page::Map},       {"quit", Renderer::Page::ConfirmQuit}};
+      for (auto& pg : pages)
+        if (menuArg == pg.first) r->openMenu(pg.second), r->pageTime = 1.5f;
+    }
+    if (!snapshot.empty()) return runSnapshot(*r, snapshot, snapW, snapH);
+    r->startWorkers(3);
+    if (!skipMenu) r->openMenu(Renderer::Page::Title);
+    else r->gameStarted = true;
+
+    NSApplication* app = [NSApplication sharedApplication];
+    [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+    NSMenu* bar = [NSMenu new];
+    NSMenuItem* appItem = [NSMenuItem new];
+    [bar addItem:appItem];
+    NSMenu* appMenu = [NSMenu new];
+    [appMenu addItemWithTitle:@"Quit SA Native" action:@selector(terminate:) keyEquivalent:@"q"];
+    appItem.submenu = appMenu;
+    app.mainMenu = bar;
+    SADelegate* d = [SADelegate new];
+    d.renderer = r;
+    app.delegate = d;
+    [app run];
+  }
+  return 0;
+}

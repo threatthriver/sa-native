@@ -1,0 +1,48 @@
+# SA Native roadmap
+
+Order is by visual and playable payoff. `[x]` = done and verified, `[ ]` = not started, `[~]` = partly done.
+
+## Done
+- [x] Data loaders: IMG, IDE, IPL, DFF, TXD, water.dat
+- [x] Map rendering, LOD switching, streaming on background threads
+- [x] Collision (COL2/COL3), on-foot controller, third-person camera
+- [x] 60 fps benchmark mode and physics test
+
+## Done today
+1. [x] Game clock, time of day lighting and sky colours from `timecyc.dat`
+2. [x] Animated water with waves, sky reflection and sun glint (shoreline fade still to do)
+3. [x] Sun, moon and stars, clouds
+4. [x] Skinned character: skeleton, bone weights, `ped.ifp` animations (idle, walk, run, sprint, jump, fall, land) with cross-fades
+5. [x] Soft blob shadow under the player (real shadow maps still to do)
+6. [x] Grass tufts from the game's grass models, placed on grass-type ground (collision surface ids) and on green lawn areas of the radar map
+7. [x] HUD: clock, rotating minimap from the 144 radar tiles with player arrow and north marker, coordinates
+
+## Done (comparison with the original, round 1)
+8. [x] CJ as the player, from his default clothing pieces (was the fam1 ped)
+9. [x] Original HUD layout with the game's fonts and sprites: clock, fist, health bar, money, radar ring and
+   blips, area names from the GXT text (wanted stars and armour bar are drawn when those values are set)
+10. [x] Pedestrians from pedgrp.dat walking on pavement, with walk styles per ped type
+11. [x] Parked cars from the car generators, with wheels, carcols.dat paint and paint shading; characters
+    are pushed out of their boxes
+
+12. [x] Title screen, main menu, pause menu with map, options (display, controls), quit confirmation,
+    using the game's art, fonts and GXT text
+
+## Next session (in this order)
+- [ ] Enter and drive cars (handling.cfg), then moving traffic on paths (nodes*.dat)
+- [ ] Peds reacting to the player (bumping, fleeing), ped-to-ped avoidance
+- [ ] Grass density and type per ground surface from `plants.dat`, plus trees and bushes from `procobj.dat`
+- [ ] Shoreline fade on water, real shadow maps
+- [ ] Ped variety: load more of the generic ped models (needed for pedestrians anyway)
+
+## Later
+- [ ] Vehicles: models, colours, handling.cfg physics, enter and exit
+- [ ] Pedestrians and traffic (paths*.ipl, popcycle.dat)
+- [ ] Combat, weapons, health, wanted level
+- [ ] Sound effects and radio
+- [ ] Particles and effects (effects.fxp)
+- [ ] Weather (rain, fog, storms)
+- [ ] Interiors
+- [ ] Save and load (menu pages exist; Load Game is greyed out), audio setup page
+- [ ] Mission script VM (main.scm), cutscenes
+- [ ] Gamepad support
