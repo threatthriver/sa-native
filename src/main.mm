@@ -172,6 +172,7 @@ struct Ped {
   sa::Player body;
   float yaw = 0, think = 0, stuck = 0, life = 0;
   const sa::IfpAnim* walk = nullptr;
+  float walkSpeed = 1.556f;  // walk's own root-bone ground speed; keeps its feet from sliding
 };
 struct ParkedCar {
   int id = 0;
@@ -1411,13 +1412,16 @@ class Renderer {
         fade = 0.06f;
       } else if (p.speed2d > 7.2f) {
         a = ifp.find("sprint_civi");
-        speed = std::clamp(p.speed2d / 7.5f, 0.6f, 1.5f);
+        // 9.562 = sprint_civi's own root-bone ground speed (anim/ped.ifp); speed stays ~1.0
+        // at the player's sprint target so feet don't slide, and only drifts from it at the
+        // edges of the gait while accelerating/decelerating.
+        speed = std::clamp(p.speed2d / 9.562f, 0.6f, 1.5f);
       } else if (p.speed2d > 3.5f) {
         a = ifp.find("run_player");
-        speed = std::clamp(p.speed2d / 4.6f, 0.6f, 1.5f);
+        speed = std::clamp(p.speed2d / 5.706f, 0.6f, 1.5f);  // run_player's own ground speed
       } else if (p.speed2d > 0.3f) {
         a = ifp.find("walk_player");
-        speed = std::clamp(p.speed2d / 1.8f, 0.6f, 1.6f);
+        speed = std::clamp(p.speed2d / 1.556f, 0.6f, 1.6f);  // walk_player's own ground speed
       }
     }
     wasGrounded = p.grounded;
@@ -1546,6 +1550,8 @@ class Renderer {
       pd->body.heading = pd->yaw;
       pd->think = U(rng) * 0.3f;
       pd->walk = walkAnimFor(t->animGroup);
+      float ns = sa::naturalSpeed(pd->walk);
+      if (ns > 0.1f) pd->walkSpeed = ns;  // else keep the walk_player fallback above
       peds.push_back(std::move(pd));
       pedSpawnTimer = 0.35f;
     }
@@ -1577,10 +1583,13 @@ class Renderer {
       in.camYaw = pd.yaw;
       in.forward = 1;
       in.walk = true;
+      in.walkSpeedOverride = pd.walkSpeed;
       pd.body.update(collision, in, dt);
       pushOutOfCars(pd.body.pos, 0.35f);
       pd.stuck = pd.body.speed2d < 0.3f ? pd.stuck + dt : 0;
-      float sp = std::clamp(pd.body.speed2d / 1.6f, 0.6f, 1.4f);
+      // pd.walkSpeed is this ped's own walk clip's natural ground speed, so at the ped's
+      // target speed this ratio is ~1.0 and the stride matches the ground exactly.
+      float sp = std::clamp(pd.body.speed2d / pd.walkSpeed, 0.6f, 1.4f);
       if (pd.body.speed2d < 0.2f) animateInstance(pd.ch, ifp.find("idle_stance"), 0.25f, true, 1.f, dt);
       else animateInstance(pd.ch, pd.walk, 0.25f, true, sp, dt);
     }

@@ -64,6 +64,23 @@ const IfpAnim* IfpLibrary::find(const std::string& name) const {
   return it == anims_.end() ? nullptr : &it->second;
 }
 
+// Ground speed (m/s) the clip's own root-bone motion implies, from its horizontal
+// displacement over the full cycle. Lets playback speed and target move speed share
+// one number per animation instead of separately tuned constants, so feet track the
+// ground exactly at that one speed (and only approximately away from it).
+float naturalSpeed(const IfpAnim* a) {
+  if (!a || a->duration <= 0) return 0;
+  for (const IfpTrack& tr : a->tracks) {
+    if (tr.boneId != 0 || !tr.hasT || tr.t.size() < 6) continue;
+    size_t last = tr.t.size() / 3 - 1;
+    float dx = tr.t[last * 3 + 0] - tr.t[0];
+    float dy = tr.t[last * 3 + 1] - tr.t[1];
+    float dist = std::sqrt(dx * dx + dy * dy);
+    return dist / a->duration;
+  }
+  return 0;
+}
+
 // ---------------------------------------------------------------- math
 
 static void mm4(const float* a, const float* b, float* o) {

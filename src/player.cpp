@@ -23,7 +23,11 @@ void Player::step(const CollisionWorld& cw, const PlayerInput& in, float h) {
   float rx = fy, ry = -fx;
   float dx = fx * in.forward + rx * in.strafe, dy = fy * in.forward + ry * in.strafe;
   float len = std::sqrt(dx * dx + dy * dy);
-  float target = in.walk ? 2.0f : in.sprint ? 9.0f : 5.5f;
+  // Match each gait's target speed to its clip's own root-bone ground speed (measured from
+  // anim/ped.ifp: walk_player 1.556, run_player 5.706, sprint_civi 9.562 m/s) so feet don't
+  // slide against the ground; see the matching speed/naturalSpeed scaling in main.mm.
+  float target = in.walk ? (in.walkSpeedOverride > 0 ? in.walkSpeedOverride : 1.556f)
+                : in.sprint ? 9.562f : 5.706f;
   float tvx = 0, tvy = 0;
   if (len > 1e-3f) {
     dx /= len, dy /= len;

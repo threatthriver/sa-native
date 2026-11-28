@@ -8,6 +8,10 @@ struct PlayerInput {
   float forward = 0, strafe = 0;  // -1..1, relative to the camera
   float camYaw = 0;
   bool sprint = false, walk = false, jump = false;
+  // Overrides the walk gait's target ground speed (m/s); 0 means use the default
+  // (walk_player's own natural speed). Lets each ped move at the speed its own walk
+  // clip's root-bone motion implies, so its feet never slide against the ground.
+  float walkSpeedOverride = 0;
 };
 
 struct Player {

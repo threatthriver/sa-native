@@ -27,10 +27,14 @@ class IfpLibrary {
   bool load(const std::string& path);
   const IfpAnim* find(const std::string& name) const;  // case-insensitive
   size_t count() const { return anims_.size(); }
-
  private:
   std::unordered_map<std::string, IfpAnim> anims_;
 };
+
+// Ground speed (m/s) implied by an anim's own root-bone displacement over its cycle, or 0
+// if it has no root translation track (e.g. idle). Namespace-scope since it takes no
+// library state.
+float naturalSpeed(const IfpAnim* a);
 
 struct BonePose {
   float q[4] = {0, 0, 0, 1};
