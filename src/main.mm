@@ -3477,6 +3477,9 @@ class Renderer {
         tc.nextArea = a.route[1].area, tc.nextNode = a.route[1].node;
         tc.laneOffset = a.route[0].laneOff, tc.targetSpeed = a.route[0].cruise * a.speedFactor;
       }
+      // Offline runs have no loader threads: load the model now, or the car keeps the
+      // unloaded-model height (body on the road) until the next step.
+      if (!async && models[tc.car.id].state == 0) loadModel(tc.car.id);
       auto it = models.find(tc.car.id);
       if (it != models.end() && it->second.state == 1) {
         tc.car.pos[2] = a.groundZ - it->second.minZ;
