@@ -269,6 +269,7 @@ class Renderer {
   std::vector<TrafficCar> traffic;
   float trafficSpawnTimer = 0;
   bool driving = false;
+  bool coasting = false;  // left a moving car: activeCar keeps rolling driverless until it stops
   sa::VehicleState activeCar;
   int nextDrivenKey = -1;
   std::string vehText;
@@ -1187,7 +1188,8 @@ class Renderer {
       }
       case Page::Controls:
         it = {{"W A S D", "MOVE", false},      {"MOUSE", "LOOK", false},          {"SHIFT", "SPRINT", false},
-              {"OPTION", "WALK", false},       {"SPACE", "JUMP", false},          {"F", "FLY / ON FOOT", false},
+              {"OPTION", "WALK", false},       {"SPACE", "JUMP", false},          {"F", "ENTER / EXIT CAR", false},
+              {"0", "FREE CAMERA", false},
               {"1 - 5", "TELEPORT", false},    {", .", "TIME OF DAY", false},     {"ESC", "PAUSE MENU", false},
               {gxt("FEDS_TB", "Back")}};
         break;
@@ -1351,6 +1353,7 @@ class Renderer {
     stats = Stats();
     walkMode = true;
     driving = false;
+    coasting = false;
     vehTimer = 0;
     peds.clear();
     traffic.clear();
@@ -2501,6 +2504,14 @@ class Renderer {
     };
     for (auto& kv : parked) pushOne(kv.second);
     for (auto& tc : traffic) pushOne(tc.car);
+    if (coasting) {
+      ParkedCar pc;
+      pc.id = activeCar.defId;
+      pc.pos[0] = activeCar.pos.x, pc.pos[1] = activeCar.pos.y, pc.pos[2] = activeCar.pos.z;
+      pc.angle = activeCar.angle;
+      pc.placed = true;
+      pushOne(pc);
+    }
   }
   void updateZone(float dt) {
     const sa::Zone* z = pop.zoneAt(player.pos.x, player.pos.y, player.pos.z);
@@ -2514,25 +2525,6 @@ class Renderer {
     zoneTimer = std::max(0.f, zoneTimer - dt);
     vehTimer = std::max(0.f, vehTimer - dt);
   }
-  int nearestParkedCar(float maxDist) const {
-    int best = INT_MIN;
-    float bestD2 = maxDist * maxDist;
-    for (auto& kv : parked) {
-      const ParkedCar& pc = kv.second;
-      if (!pc.placed) continue;
-      float dx = pc.pos[0] - player.pos.x, dy = pc.pos[1] - player.pos.y, dz = pc.pos[2] - player.pos.z;
-      float d2 = dx * dx + dy * dy + dz * dz;
-      if (d2 < bestD2) bestD2 = d2, best = kv.first;
-    }
-    for (size_t i = 0; i < traffic.size(); i++) {
-      const ParkedCar& pc = traffic[i].car;
-      if (!pc.placed) continue;
-      float dx = pc.pos[0] - player.pos.x, dy = pc.pos[1] - player.pos.y, dz = pc.pos[2] - player.pos.z;
-      float d2 = dx * dx + dy * dy + dz * dz;
-      if (d2 < bestD2) bestD2 = d2, best = 1000000 + (int)i;
-    }
-    return best;
-  }
   const sa::HandlingData& handlingFor(int defId) const {
     static const sa::HandlingData kDefault;
     auto vit = pop.vehicles.find(defId);
@@ -2540,35 +2532,97 @@ class Renderer {
     auto hit = pop.handling.find(vit->second.handlingId);
     return hit == pop.handling.end() ? kDefault : hit->second;
   }
-  void toggleVehicle() {
-    if (!walkMode) return;
-    if (driving) {
-      float rx = std::cos(activeCar.angle), ry = std::sin(activeCar.angle);
-      float ex = activeCar.pos.x - rx * (activeCar.halfW + 0.65f);
-      float ey = activeCar.pos.y - ry * (activeCar.halfW + 0.65f);
-      sa::Hit h;
-      float gz;
-      if (!groundAt(ex, ey, activeCar.pos.z + 2.f, activeCar.pos.z - 5.f, h, gz)) {
-        ex = activeCar.pos.x + rx * (activeCar.halfW + 0.65f);
-        ey = activeCar.pos.y + ry * (activeCar.halfW + 0.65f);
-        if (!groundAt(ex, ey, activeCar.pos.z + 2.f, activeCar.pos.z - 5.f, h, gz)) gz = activeCar.pos.z + activeCar.minZ;
-      }
-      player.pos = {ex, ey, gz + 0.05f};
-      player.vel = {0, 0, 0};
-      player.heading = activeCar.angle + 1.5707963f;
-      player.grounded = true;
+  // Turns the driverless activeCar back into an ordinary parked car.
+  void parkActiveCar() {
+    ParkedCar pc;
+    pc.id = activeCar.defId;
+    pc.pos[0] = activeCar.pos.x, pc.pos[1] = activeCar.pos.y, pc.pos[2] = activeCar.pos.z;
+    pc.angle = activeCar.angle;
+    std::memcpy(pc.col, activeCar.col, sizeof pc.col);
+    pc.placed = true;
+    parked[nextDrivenKey--] = pc;
+    coasting = false;
+  }
+  void updateCoastingCar(float dt) {
+    if (!coasting || driving) return;
+    activeCar.update(collision, handlingFor(activeCar.defId), sa::VehicleInput{}, dt);
+    if (activeCar.grounded && std::fabs(activeCar.speed) < 0.3f) parkActiveCar();
+  }
+  // Horizontal gap between the player and a car's footprint (0 when touching or inside).
+  float carGap(const ParkedCar& pc) const {
+    auto it = models.find(pc.id);
+    if (it == models.end() || it->second.state != 1) return 1e9f;
+    const GpuModel& gm = it->second;
+    float dx = player.pos.x - pc.pos[0], dy = player.pos.y - pc.pos[1];
+    if (std::fabs(player.pos.z - pc.pos[2]) > 2.5f) return 1e9f;
+    float c = std::cos(pc.angle), s = std::sin(pc.angle);
+    float lx = dx * c + dy * s, ly = -dx * s + dy * c;
+    float ox = std::max({gm.bmin[0] - lx, 0.f, lx - gm.bmax[0]});
+    float oy = std::max({gm.bmin[1] - ly, 0.f, ly - gm.bmax[1]});
+    return std::sqrt(ox * ox + oy * oy);
+  }
+  // Car the player can get into with F/Enter: footprint within 2 m, like standing by a door.
+  // -2 = the car the player just stepped out of (still rolling), INT_MIN = none.
+  static constexpr float kEnterGap = 2.0f;
+  int nearestEnterableCar() const {
+    int best = INT_MIN;
+    float bestGap = kEnterGap;
+    if (coasting) {
       ParkedCar pc;
       pc.id = activeCar.defId;
       pc.pos[0] = activeCar.pos.x, pc.pos[1] = activeCar.pos.y, pc.pos[2] = activeCar.pos.z;
       pc.angle = activeCar.angle;
-      std::memcpy(pc.col, activeCar.col, sizeof pc.col);
-      pc.placed = true;
-      parked[nextDrivenKey--] = pc;
+      float g = carGap(pc);
+      if (g < bestGap) bestGap = g, best = -2;
+    }
+    for (auto& kv : parked)
+      if (kv.second.placed) {
+        float g = carGap(kv.second);
+        if (g < bestGap) bestGap = g, best = kv.first;
+      }
+    for (size_t i = 0; i < traffic.size(); i++)
+      if (traffic[i].car.placed) {
+        float g = carGap(traffic[i].car);
+        if (g < bestGap) bestGap = g, best = 1000000 + (int)i;
+      }
+    return best;
+  }
+  void toggleVehicle() {
+    if (!walkMode) return;
+    if (driving) {
+      // Driver's door is on the car's left (-X); use the right side when the left is
+      // blocked by a wall or has no ground under it.
+      float rx = std::cos(activeCar.angle), ry = std::sin(activeCar.angle);
+      float off = activeCar.halfW + 0.65f, cz = activeCar.pos.z + 0.6f;
+      float ex = 0, ey = 0, gz = 0;
+      bool found = false;
+      for (float side : {-1.f, 1.f}) {
+        float x = activeCar.pos.x + side * rx * off, y = activeCar.pos.y + side * ry * off;
+        if (collision.raycast({activeCar.pos.x, activeCar.pos.y, cz}, {x, y, cz}).hit) continue;
+        sa::Hit h;
+        float z;
+        if (!groundAt(x, y, activeCar.pos.z + 2.f, activeCar.pos.z - 5.f, h, z)) continue;
+        ex = x, ey = y, gz = z, found = true;
+        break;
+      }
+      if (!found) return;  // boxed in on both sides: stay in the car
+      player.pos = {ex, ey, gz + 0.05f};
+      player.vel = {0, 0, 0};
+      player.heading = activeCar.angle + 1.5707963f;
+      player.grounded = true;
       driving = false;
+      if (std::fabs(activeCar.speed) > 1.0f) coasting = true;  // the car rolls on without you
+      else parkActiveCar();
       return;
     }
-    int key = nearestParkedCar(4.2f);
+    int key = nearestEnterableCar();
     if (key == INT_MIN) return;
+    if (key == -2) {  // back into the car that is still rolling
+      coasting = false;
+      driving = true;
+      return;
+    }
+    if (coasting) parkActiveCar();  // activeCar is about to be reused
     bool fromTraffic = key >= 1000000;
     ParkedCar pc = fromTraffic ? traffic[(size_t)(key - 1000000)].car : parked[key];
     auto it = models.find(pc.id);
@@ -2992,7 +3046,7 @@ class Renderer {
     };
     for (auto& kv : parked) carCast(kv.second);
     for (auto& tc : traffic) carCast(tc.car);
-    if (driving) {
+    if (driving || coasting) {
       auto it = models.find(activeCar.defId);
       if (it != models.end() && it->second.state == 1) {
         Mat4 mm;
@@ -3217,7 +3271,7 @@ class Renderer {
         drawCar(kv.second);
       }
       for (auto& tc : traffic) drawCar(tc.car);
-      if (driving) {
+      if (driving || coasting) {
         auto it = models.find(activeCar.defId);
         if (it != models.end() && it->second.state == 1) {
           const GpuModel& gm = it->second;
@@ -3347,7 +3401,7 @@ class Renderer {
       [enc setVertexBuffer:gm.vb offset:0 atIndex:0];
       drawCarSub(*b.car, gm, gm.subs[b.sub], true);
     }
-    if (walkMode && driving) {
+    if (walkMode && (driving || coasting)) {
       auto it = models.find(activeCar.defId);
       if (it != models.end() && it->second.state == 1) {
         const GpuModel& gm = it->second;
@@ -3428,6 +3482,7 @@ static void stepGame(Renderer& r, const sa::PlayerInput& in, float dt, const sa:
       r.cam.yaw += diff * std::min(1.0f, 2.2f * dt);
     }
   } else {
+    r.updateCoastingCar(dt);
     r.player.update(r.collision, in, dt);
     r.pushOutOfCars(r.player.pos, 0.35f);
     r.updateCharacter(dt);
@@ -3451,7 +3506,7 @@ static void stepGame(Renderer& r, const sa::PlayerInput& in, float dt, const sa:
   r.scatterSumMs += gms + pms;
   if (gms + pms > 8) std::fprintf(stderr, "slow scatter: grass %.2f procobj %.2f ms (tufts %zu, cells %zu)\n", gms, pms, r.tufts.size(), r.procCells.size());
   if (r.player.pos.z < -60) {
-    r.driving = false;
+    r.driving = r.coasting = false;
     placePlayer(r, 2495, -1687);
   }
   followCamera(r);
@@ -3500,8 +3555,22 @@ static void teleport(Camera& c, int slot) {
   c.yaw = s.yaw, c.pitch = s.pitch;
 }
 
+// F / Enter: get into the nearest car or out of the current one, as in the original.
+// Away from any car it does nothing.
+static void pressF(Renderer& r) { r.toggleVehicle(); }
+// Debug free camera (0): leave the player and fly, or land on foot under the camera.
+static void toggleFly(Renderer& r) {
+  if (r.driving) return;
+  if (r.coasting) r.parkActiveCar();
+  r.walkMode = !r.walkMode;
+  if (r.walkMode) {
+    placePlayer(r, r.cam.pos[0], r.cam.pos[1]);
+    r.cam.pitch = -0.2f;
+  }
+}
 static void teleportAny(Renderer& r, int slot) {
   if (slot < 0 || slot >= (int)(sizeof kSpots / sizeof kSpots[0])) return;
+  if (r.driving || r.coasting) r.parkActiveCar();  // leave the car where it was
   r.driving = false;
   if (r.walkMode) {
     placePlayer(r, kSpots[slot].wx, kSpots[slot].wy);
@@ -3536,6 +3605,7 @@ static float gSnapFwd = 0, gSnapStrafe = 0;
 static int gSnapSteps = 120;
 static bool gSnapSprint = false, gSnapWalk = false;
 static bool gSnapCrowd = false, gSnapDrive = false;
+static std::vector<int> gSnapKeyF;  // test hook: steps at which F is pressed
 static int gSaveTest = -1;  // test hook: save to this slot after the steps, move away, load it back  // test hooks: peds lined up ahead; start in a car at full throttle
 static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
   MTLTextureDescriptor* cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -3591,6 +3661,14 @@ static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
           pd.state = Ped::Wander;
         }
       }
+      for (int ks : gSnapKeyF)
+        if (i == ks) {
+          int near = r.driving ? INT_MIN : r.nearestEnterableCar();
+          pressF(r);
+          std::fprintf(stderr, "F at step %d: near car %s -> %s, player %.1f %.1f %.1f, car %.1f %.1f %.1f speed %.1f\n", i,
+                       near == INT_MIN ? "none" : "yes", r.driving ? "driving" : (r.walkMode ? "on foot" : "FLYING"), r.player.pos.x,
+                       r.player.pos.y, r.player.pos.z, r.activeCar.pos.x, r.activeCar.pos.y, r.activeCar.pos.z, r.activeCar.speed);
+        }
       sa::VehicleInput full;
       full.throttle = 1;
       stepGame(r, idle, 1 / 60.f, r.driving && gSnapDrive ? &full : nullptr);
@@ -3600,6 +3678,10 @@ static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
       }
     }
   }
+  if (!gSnapKeyF.empty())
+    std::fprintf(stderr, "vehicle: %s, car %.1f %.1f speed %.1f, parked %zu, player %.1f %.1f\n",
+                 r.driving ? "driving" : (r.coasting ? "coasting" : (r.walkMode ? "on foot" : "FLYING")), r.activeCar.pos.x,
+                 r.activeCar.pos.y, r.activeCar.speed, r.parked.size(), r.player.pos.x, r.player.pos.y);
   if (r.walkMode)
     std::fprintf(stderr, "save point: %s z %.2f, model state %d size %.2f x %.2f x %.2f, menu %s\n", r.saveZKnown ? "placed" : "missing", r.saveZ,
                  r.models[1277].state, r.models[1277].bmax[0] - r.models[1277].bmin[0], r.models[1277].bmax[1] - r.models[1277].bmin[1],
@@ -3709,18 +3791,8 @@ static void setCapture(bool on) {
     if (k == 5) r.grassOn = !r.grassOn;                                  // G  grass on / off
     if (k == 35) r.pedsOn = !r.pedsOn;                                   // P  pedestrians on / off
     if (k == 9) r.carsOn = !r.carsOn;                                    // V  parked cars on / off
-    if (k == 36 || k == 76) r.toggleVehicle();                           // Enter: enter / exit car
-    if (k == 3) {                                                        // F: enter/exit car if near, else walk <-> fly
-      if (r.driving || (r.walkMode && r.nearestParkedCar(4.2f) != INT_MIN)) {
-        r.toggleVehicle();
-      } else {
-        r.walkMode = !r.walkMode;
-        if (r.walkMode) {
-          placePlayer(r, r.cam.pos[0], r.cam.pos[1]);
-          r.cam.pitch = -0.2f;
-        }
-      }
-    }
+    if (k == 36 || k == 76 || k == 3) pressF(r);                         // Enter / F: enter or exit car
+    if (k == 29) toggleFly(r);                                           // 0: debug free camera
   }
   gKeys.insert(k);
 }
@@ -4021,6 +4093,7 @@ int main(int argc, const char** argv) {
       else if (a == "--crowd") gSnapCrowd = true;
       else if (a == "--savetest" && i + 1 < argc) gSaveTest = std::atoi(argv[++i]) - 1;
       else if (a == "--drivetest") gSnapDrive = true;
+      else if (a == "--keyf" && i + 1 < argc) gSnapKeyF.push_back(std::atoi(argv[++i]));
       else if (a == "--walkslow") gSnapWalk = true;
       else if (a == "--player" && i + 2 < argc) playerX = (float)std::atof(argv[++i]), playerY = (float)std::atof(argv[++i]), playerSet = true;
       else if (a == "--yaw" && i + 1 < argc) yawArg = (float)std::atof(argv[++i]), yawSet = true;

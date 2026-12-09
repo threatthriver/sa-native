@@ -32,7 +32,7 @@ renders a menu page offscreen.
 
 ## Controls
 
-| Key | On foot (default) | Flying (press F) |
+| Key | On foot (default) | Flying (press 0) |
 | --- | --- | --- |
 | Click | Capture mouse look | same |
 | Esc | Pause menu | same |
@@ -41,8 +41,8 @@ renders a menu page offscreen.
 | Option | Walk | |
 | Space | Jump | Up (E also) |
 | Q / C | | Down |
-| Enter / F (near car) | Enter or exit parked car (W/S drive, A/D steer, Space handbrake) | |
-| F (away from car) | Switch to flying | Land here on foot |
+| Enter / F | Enter the car within 2 m, or get out (W/S drive, A/D steer, Space handbrake); a car left while moving rolls on; away from cars does nothing | |
+| 0 | Debug free camera (fly) | Land here on foot |
 | 1-5 | Grove Street, Downtown LS, San Fierro, Las Venturas, Mount Chiliad | same |
 | [ / ] | Draw distance | same |
 | , / . | Time back / forward one hour | same |
