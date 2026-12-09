@@ -2402,7 +2402,7 @@ class Renderer {
   struct PedLog {
     bool on = false;
     float sampleT = 0;
-    double pedSeconds = 0, distSum = 0, roadTime = 0, roadStill = 0, roadishStill = 0;
+    double pedSeconds = 0, distSum = 0, roadTime = 0, roadStill = 0, roadishStill = 0, bumpTime = 0;
     float distMax = 0;
     int samples = 0, far3 = 0, reversals = 0, crossings = 0, lightWaits = 0, kerbWaits = 0, chats = 0, pauses = 0;
     int spawnNode = 0, spawnPave = 0, joins = 0;
@@ -2416,6 +2416,13 @@ class Renderer {
     pedLog.sampleT += dt;
     if (pedLog.sampleT < 0.1f) return;
     pedLog.sampleT -= 0.1f;
+    for (size_t i = 0; i < peds.size(); i++)  // walking people bumping into each other (not chatting pairs)
+      for (size_t j = i + 1; j < peds.size(); j++) {
+        const Ped &a = *peds[i], &b = *peds[j];
+        if (a.state != Ped::Wander || b.state != Ped::Wander || a.body.speed2d < 0.3f || b.body.speed2d < 0.3f) continue;
+        if (std::hypot(a.body.pos.x - b.body.pos.x, a.body.pos.y - b.body.pos.y) < 0.8f && std::fabs(a.body.pos.z - b.body.pos.z) < 1.5f)
+          pedLog.bumpTime += 0.1;
+      }
     for (auto& pp : peds) {
       Ped& pd = *pp;
       if (pd.state != Ped::Wander) {
@@ -2454,10 +2461,10 @@ class Renderer {
     std::fprintf(stderr,
                  "pedlog: %.0f ped-s wandering; path distance mean %.2f m, max %.2f m, %.1f%% of samples > 3 m; "
                  "sharp reversals %d (%.2f per ped-minute); in a car lane %.1f s, standing there %.1f s, standing off "
-                 "pavement near a road %.1f s; crossings %d, "
+                 "pavement near a road %.1f s; walking peds closer than 0.8 m %.1f s; crossings %d, "
                  "kerb waits %d (light waits %d), chats %d, pauses %d; spawns on nodes %d, on pavement %d, rejoins %d\n",
                  L.pedSeconds, L.samples ? L.distSum / L.samples : 0.0, L.distMax, L.samples ? 100.0 * L.far3 / L.samples : 0.0,
-                 L.reversals, L.reversals / mins, L.roadTime, L.roadStill, L.roadishStill, L.crossings, L.kerbWaits, L.lightWaits, L.chats,
+                 L.reversals, L.reversals / mins, L.roadTime, L.roadStill, L.roadishStill, L.bumpTime, L.crossings, L.kerbWaits, L.lightWaits, L.chats,
                  L.pauses, L.spawnNode, L.spawnPave, L.joins);
     if (!L.stepMs.empty()) {
       std::vector<float> v = L.stepMs;
@@ -2723,6 +2730,7 @@ class Renderer {
     pd.navLeft = pd.idle ? pd.idle->duration : 0.5f;
     pd.chatWith = 0;
     pd.chatCool = 40.f + 20.f * std::uniform_real_distribution<float>(0.f, 1.f)(rng);
+    pd.shift = pd.obsShift = 0.75f, pd.holdT = 3.f;  // the two walk off keeping right, past each other
   }
   // Wandering on the ped network: walk segment to segment with smooth steering, wait at kerbs,
   // pause, chat. Returns false for a ped that is off the network (the caller roams the pavement).
@@ -2940,8 +2948,12 @@ class Renderer {
     auto avoid = [&](const sa::V3& op, const sa::V3& ov, float radius) {
       float dx = op.x - pos.x, dy = op.y - pos.y;
       float f = dx * fx + dy * fy;
-      if (f < 0.2f || f > 4.f || std::fabs(op.z - pos.z) > 1.5f) return;
       float l = -dx * fy + dy * fx;  // + = on my left
+      if (f > -0.6f && f < 0.2f && std::fabs(l) < 0.9f && std::fabs(op.z - pos.z) < 1.5f) {  // beside me: make room
+        want += (l > 0 ? 1.f : -1.f) * (0.9f - std::fabs(l)) * 1.2f;
+        return;
+      }
+      if (f < 0.2f || f > 4.f || std::fabs(op.z - pos.z) > 1.5f) return;
       float closing = mySp - (ov.x * fx + ov.y * fy);
       if (closing < 0.25f && f > 1.f) return;  // walking away at my pace
       float need = 0.75f + radius;
