@@ -28,6 +28,8 @@ Order is by visual and playable payoff. `[x]` = done and verified, `[ ]` = not s
 12. [x] Title screen, main menu, pause menu with map, options (display, controls), quit confirmation,
     using the game's art, fonts and GXT text
 
+The full list of what the original has and the port lacks is in TODO.md.
+
 ## Next session (in this order)
 - [x] Enter and drive cars (`handling.cfg`)
 - [x] Moving traffic on paths (`NODES*.DAT`)
@@ -46,7 +48,8 @@ Order is by visual and playable payoff. `[x]` = done and verified, `[ ]` = not s
 - [x] Shoreline fade on water (opaque pass writes camera distance to a memoryless R32Float target; water reads it in-tile)
 - [x] F / Enter only enter or exit cars (2 m from the car's footprint; exit on the driver's side,
   passenger side if walled in); the debug free camera moved to 0. A car left while moving rolls on.
-- [ ] Car-vs-car collision (driven and rolling cars currently pass through parked and traffic cars)
+- [x] Car-vs-car collision, rigid-body car physics from handling.cfg, traffic on real lanes with lights and
+  junction rules, peds on the ped path network, wheels/lights, loading screens, one cursor (Batch 1 in TODO.md)
 - [ ] Ped variety: load more of the generic ped models (needed for pedestrians anyway)
 
 ## Later
