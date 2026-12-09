@@ -2550,7 +2550,7 @@ class Renderer {
       float wk = (cosT < -0.5f ? 0.04f : 0.3f) + std::max(0.f, cosT) + (cosT > -0.4f ? 0.3f : 0.f);
       if (nb[k].n == from) wk = c == 1 ? 1.f : 0.f;
       if (!atStub && pedNav.isStub(nb[k].n)) wk *= 0.08f;
-      if (nb[k].cross & sa::kPedCrossRoad) wk *= 0.7f;
+      if (nb[k].cross & sa::kPedCrossRoad) wk *= 1.6f;  // crossing links are rare: take them when there
       w[k] = wk, total += wk;
     }
     std::uniform_real_distribution<float> U(0.f, 1.f);
@@ -2779,8 +2779,11 @@ class Renderer {
       bool light = pd.navNextCross & sa::kPedCrossLight;
       double cyc = timeSeconds - sa::RoadPaths::kLightCycle * std::floor(timeSeconds / sa::RoadPaths::kLightCycle);
       bool lightOk = !light || (sa::RoadPaths::pedsMayCross(timeSeconds) && sa::RoadPaths::kLightCycle - cyc > 2.0);
-      float minLook = (pd.navCross & sa::kPedCrossRoad) ? 0.f : 0.8f;  // straight on from a traffic island
-      if (pd.navT >= minLook && lightOk && !carDanger(c, light)) {
+      bool fromCrossing = pd.navCross & sa::kPedCrossRoad;
+      float minLook = fromCrossing ? 0.f : 0.8f;  // straight on from a traffic island
+      // Halfway over (a crossing chain with no island): only a car about to arrive holds it up.
+      bool midRoad = fromCrossing && roadish(pos);
+      if (pd.navT >= minLook && (midRoad ? !carDanger(c, true) : lightOk && !carDanger(c, light))) {
         beginSegment(pd, pd.navTo, pd.navNext, pd.navNextCross);
         pd.nav = Ped::NavCross;
         pd.navT = 0;
@@ -2814,8 +2817,12 @@ class Renderer {
     float along = (pos.x - p0x) * ldx + (pos.y - p0y) * ldy;
     float lat = (pos.x - p0x) * rx + (pos.y - p0y) * ry;
     float remaining = len - along;
-    float pathZ = s.az + (s.bz - s.az) * std::clamp(along / len, 0.f, 1.f);
-    if (std::fabs(lat) > 8.f || along < -8.f || remaining < -8.f || std::fabs(pos.z - pathZ) > 4.f) {
+    auto pathZAt = [&](float x, float y) {  // height of the node line next to (x, y)
+      float t = std::clamp(((x - s.ax) * s.dx + (y - s.ay) * s.dy) / s.len, 0.f, 1.f);
+      return s.az + (s.bz - s.az) * t;
+    };
+    float pathZ = pathZAt(pos.x, pos.y);
+    if (pd.navT > 1.f && (std::fabs(lat) > 8.f || along < -8.f || remaining < -8.f || std::fabs(pos.z - pathZ) > 4.f)) {
       // Shoved, teleported or lost: back onto the nearest segment.
       if (!joinNet(pd, 40.f)) {
         pd.nav = Ped::NavFree;
@@ -2850,8 +2857,14 @@ class Renderer {
       aimX = p0x + ldx * a, aimY = p0y + ldy * a;
     }
     float endD = std::hypot(p0x + ldx * len - pos.x, p0y + ldy * len - pos.y);
-    bool arrived = stopAtEnd ? (remaining < 0.3f || endD < 0.35f) : blend ? (remaining < 0.6f || endD < 0.8f)
-                                                                         : (remaining < 0.35f || endD < 0.45f);
+    float queue = 0;  // others already waiting at this kerb: stop a little behind them
+    if (kerbAhead && remaining < 3.f)
+      for (auto& op : peds)
+        if (op.get() != &pd && op->nav == Ped::NavKerb && op->navTo == pd.navTo &&
+            std::hypot(op->body.pos.x - pos.x, op->body.pos.y - pos.y) < 1.6f)
+          queue = 0.8f;
+    bool arrived = stopAtEnd ? (remaining < 0.3f + queue || endD < 0.35f) : blend ? (remaining < 0.6f || endD < 0.8f)
+                                                                                 : (remaining < 0.35f || endD < 0.45f);
     if (arrived) {
       arriveNode(pd, kerbAhead);
       if (pd.nav != Ped::NavWalk && pd.nav != Ped::NavCross) return true;
@@ -2867,7 +2880,7 @@ class Renderer {
         }
         float a2 = along + 2.6f;
         float x = pd.segAx + rx * c + ldx * a2, y = pd.segAy + ry * c + ldy * a2;
-        float z = s.az + (s.bz - s.az) * std::clamp(a2 / len, 0.f, 1.f);
+        float z = pos.z + pathZAt(x, y) - pathZ;  // follow the path's slope from the ped's own height
         sa::Hit h = collision.raycast({pos.x, pos.y, pos.z + 0.9f}, {x, y, std::max(z, pos.z) + 0.9f});
         return !h.hit || std::fabs(h.normal.z) > 0.6f;  // walls block; slopes and steps don't
       };
@@ -2886,8 +2899,8 @@ class Renderer {
           Ped& o = *op;
           if (&o == &pd || o.state != Ped::Wander || o.nav != Ped::NavWalk || o.chatCool > 0 || o.life < 4.f) continue;
           float dx = o.body.pos.x - pos.x, dy = o.body.pos.y - pos.y, d2 = dx * dx + dy * dy;
-          if (d2 < 0.9f * 0.9f || d2 > 2.4f * 2.4f || std::fabs(o.body.pos.z - pos.z) > 0.8f) continue;
-          if ((chatting + 2) * 3 > (int)peds.size() + 3 || U(rng) > 0.35f || roadish(pos) || roadish(o.body.pos)) {
+          if (d2 < 0.9f * 0.9f || d2 > 2.8f * 2.8f || std::fabs(o.body.pos.z - pos.z) > 0.8f) continue;
+          if ((chatting + 2) * 3 > (int)peds.size() + 3 || U(rng) > 0.5f || roadish(pos) || roadish(o.body.pos)) {
             pd.chatCool = 8.f;  // not now: ask again a bit later
             break;
           }
@@ -3098,12 +3111,13 @@ class Renderer {
         pd->nav = Ped::NavWalk;
         pedLog.spawnNode++;
         // Now and then two people stand chatting where they appear.
+        bool pair = peds.size() < maxPeds && U(rng) < 0.2f;
         std::string m2 = pool[rng() % pool.size()];
-        const CharTemplate* t2 = pedTpl.count(m2) ? pedTpl[m2].get() : nullptr;
+        const CharTemplate* t2 = pair ? requestPedTemplate(m2, populateNow) : nullptr;
         float px = x + g.dx * 1.2f, py = y + g.dy * 1.2f;
         sa::Hit h2;
         float gz2;
-        if (peds.size() < maxPeds && U(rng) < 0.15f && t2 && t2->state == 1 && !roadish(pd->body.pos) &&
+        if (pair && t2->state == 1 && !roadish(pd->body.pos) &&
             groundAt(px, py, gz + 1.f, gz - 1.f, h2, gz2) && std::fabs(gz2 - gz) < 0.3f && !carBoxHit(px, py, gz + 0.5f, 0.4f) &&
             !collision.raycast({x, y, gz + 0.9f}, {px, py, gz2 + 0.9f}).hit) {
           Ped* o = make(m2, t2, px, py, gz2);
@@ -5040,11 +5054,18 @@ static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
   if (!gPedCam.empty() && r.walkMode) {  // test hook: look at a ped that is waiting, chatting, crossing...
     static const char* modes[] = {"free", "walk", "kerb", "cross", "pause", "chat"};
     const Ped* pick = nullptr;
-    for (auto& pp : r.peds)
-      if (pp->state == Ped::Wander && gPedCam == modes[pp->nav] && (!pick || pp->navT > pick->navT)) pick = pp.get();
+    for (int extra = 0; extra <= 1800 && !pick; extra++) {  // run on (up to 30 s) until one does
+      for (auto& pp : r.peds)
+        if (pp->state == Ped::Wander && gPedCam == modes[pp->nav] && pp->navT > 1.f && (!pick || pp->navT > pick->navT))
+          pick = pp.get();
+      if (pick) break;
+      sa::PlayerInput still;
+      still.camYaw = r.cam.yaw;
+      stepGame(r, still, 1 / 60.f);
+    }
     if (!pick && !r.peds.empty()) pick = r.peds[0].get();
     if (pick) {
-      float yaw = pick->body.heading + 2.4f;  // in front of it, a little to one side
+      float yaw = pick->body.heading + 0.6f;  // in front of it, a little to one side
       r.cam.pos[0] = pick->body.pos.x + std::cos(yaw) * 6.5f, r.cam.pos[1] = pick->body.pos.y + std::sin(yaw) * 6.5f;
       r.cam.pos[2] = pick->body.pos.z + 2.6f;
       r.cam.yaw = yaw + 3.14159265f, r.cam.pitch = -0.28f;

@@ -2,6 +2,7 @@
 // a spatial grid of ped segments (nearest segment, segments near a point) and of car path lines
 // (distance to the nearest road, used by tests), and dead-end stubs (paths leading to doors).
 #pragma once
+#include <climits>
 #include <cstdint>
 #include <vector>
 #include "paths.hpp"
@@ -12,13 +13,15 @@ struct PedNodeRef {
   bool operator==(const PedNodeRef& o) const { return area == o.area && node == o.node; }
   bool operator!=(const PedNodeRef& o) const { return !(*this == o); }
 };
-// Crossing flags of a ped link: bit 0 crosses a road, bit 1 ped traffic light.
+// Crossing flags of a ped link: bit 0 crosses a road (file flag, or the link cuts a car path
+// line), bit 1 ped traffic light (file flag).
 enum : uint8_t { kPedCrossRoad = 1, kPedCrossLight = 2 };
 struct PedSeg {
   PedNodeRef a, b;
   uint8_t cross = 0;
   float len = 0;
   float spawn = 1;  // 0..1 spawn weight per metre, from the node flags
+  uint32_t linkA = UINT32_MAX, linkB = UINT32_MAX;  // the link's index from a's and from b's side
 };
 struct PedNeighbour {
   PedNodeRef n;
@@ -29,7 +32,7 @@ class PedNav {
   void build(const RoadPaths& rp);
   bool ready() const { return rp_ != nullptr && !segs_.empty(); }
   const PathNode& node(PedNodeRef r) const { return rp_->getPedNode(r.area, r.node); }
-  // Ped-node neighbours of `n` (at most `max`); flags are OR'ed over both directions of the link.
+  // Ped-node neighbours of `n` (at most `max`) with the crossing flags of each link.
   int neighbours(PedNodeRef n, PedNeighbour* out, int max) const;
   // True when `n` lies on a dead-end branch (a stub leading to a door or a dead end).
   bool isStub(PedNodeRef n) const;

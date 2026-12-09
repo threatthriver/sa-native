@@ -50,32 +50,12 @@ void PedNav::build(const RoadPaths& rp) {
   rp_ = &rp;
   segs_.clear();
   roads_.clear();
-  // Crossing flags, OR'ed over both directions (about 4% of the links carry them on one side only).
+  // Crossing flags from the files (road crossing, ped light). About 600 ped links that cut a car
+  // path line carry no flag (alley mouths, side roads): those get the road-crossing bit below.
   for (int a = 0; a < 64; a++) {
     const PathArea& ar = rp.area(a);
     cross_[a].assign(ar.links.size(), 0);
-    for (size_t i = 0; i < ar.links.size() && i < ar.crossing.size(); i++) cross_[a][i] = ar.crossing[i];
-  }
-  for (int a = 0; a < 64; a++) {
-    const PathArea& ar = rp.area(a);
-    uint16_t nv = (uint16_t)ar.vehNodes.size();
-    for (size_t pi = 0; pi < ar.pedNodes.size(); pi++) {
-      const PathNode& n = ar.pedNodes[pi];
-      uint16_t id = (uint16_t)(nv + pi);
-      for (int k = 0; k < n.linkCount; k++) {
-        size_t L = (size_t)n.linkId + k;
-        if (L >= ar.links.size()) break;
-        PathLink l = ar.links[L];
-        if (!rp.validPedNode(l.area, l.node)) continue;
-        const PathNode& m = rp.getPedNode(l.area, l.node);
-        const PathArea& br = rp.area(l.area);
-        for (int j = 0; j < m.linkCount; j++) {
-          size_t L2 = (size_t)m.linkId + j;
-          if (L2 >= br.links.size()) break;
-          if (br.links[L2].area == a && br.links[L2].node == id) cross_[a][L] |= cross_[l.area][L2];
-        }
-      }
-    }
+    for (size_t i = 0; i < ar.links.size() && i < ar.crossing.size(); i++) cross_[a][i] = ar.crossing[i] & 3;
   }
   for (int a = 0; a < 64; a++) {
     const PathArea& ar = rp.area(a);
@@ -92,7 +72,16 @@ void PedNav::build(const RoadPaths& rp) {
         PedSeg s;
         s.a = {(uint16_t)a, id};
         s.b = {l.area, l.node};
+        s.linkA = (uint32_t)L;
         s.cross = cross_[a][L];
+        const PathArea& br = rp.area(l.area);
+        for (int j = 0; j < m.linkCount; j++) {
+          size_t L2 = (size_t)m.linkId + j;
+          if (L2 < br.links.size() && br.links[L2].area == a && br.links[L2].node == id) {
+            s.linkB = (uint32_t)L2;
+            s.cross |= cross_[l.area][L2];
+          }
+        }
         s.len = std::hypot(m.x - n.x, m.y - n.y);
         s.spawn = std::min((n.flags >> kNodeSpawnShift) & 15, (m.flags >> kNodeSpawnShift) & 15) / 15.f;
         if (s.len > 0.05f) segs_.push_back(s);
@@ -128,6 +117,28 @@ void PedNav::build(const RoadPaths& rp) {
     boxes[i * 4 + 2] = std::max(r.ax, r.bx), boxes[i * 4 + 3] = std::max(r.ay, r.by);
   }
   roadGrid_.build(boxes, roads_.size());
+  size_t crossings = 0, lit = 0, unflagged = 0;
+  for (PedSeg& sg : segs_) {
+    bool flagged = sg.cross & kPedCrossRoad;
+    const PathNode &p = node(sg.a), &q = node(sg.b);
+    auto orient = [](float ax, float ay, float bx, float by, float cx, float cy) {
+      return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    };
+    roadGrid_.query(std::min(p.x, q.x), std::min(p.y, q.y), std::max(p.x, q.x), std::max(p.y, q.y), [&](uint32_t i) {
+      const RoadSeg& r = roads_[i];
+      float o1 = orient(p.x, p.y, q.x, q.y, r.ax, r.ay), o2 = orient(p.x, p.y, q.x, q.y, r.bx, r.by);
+      float o3 = orient(r.ax, r.ay, r.bx, r.by, p.x, p.y), o4 = orient(r.ax, r.ay, r.bx, r.by, q.x, q.y);
+      if ((o1 > 0) == (o2 > 0) || (o3 > 0) == (o4 > 0)) return;
+      float t = o3 / (o3 - o4), u = o1 / (o1 - o2);  // along the ped link, along the road
+      if (std::fabs(p.z + (q.z - p.z) * t - (r.az + (r.bz - r.az) * u)) > 3.f) return;  // bridge over or under
+      sg.cross |= kPedCrossRoad;
+    });
+    if (!flagged && (sg.cross & kPedCrossRoad)) unflagged++;
+    if (sg.cross & kPedCrossRoad) crossings++;
+    if (sg.cross & kPedCrossLight) lit++;
+    cross_[sg.a.area][sg.linkA] = sg.cross;
+    if (sg.linkB != UINT32_MAX) cross_[sg.b.area][sg.linkB] = sg.cross;
+  }
   // Dead-end stubs: peel leaves off repeatedly, as long as the peeled chain stays under 30 m.
   std::vector<uint8_t> deg[64];
   std::vector<float> chain[64];
@@ -165,8 +176,10 @@ void PedNav::build(const RoadPaths& rp) {
       if (deg[nb[k].n.area][pj] == 1 && len < 30.f) queue.push_back(nb[k].n);
     }
   }
-  std::fprintf(stderr, "pednav: %zu ped segments, %zu car path lines, %zu dead-end stub nodes\n", segs_.size(), roads_.size(),
-               stubs);
+  std::fprintf(stderr,
+               "pednav: %zu ped segments (%zu cross a road: %zu at ped lights, %zu found from the geometry), %zu car path "
+               "lines, %zu dead-end stub nodes\n",
+               segs_.size(), crossings, lit, unflagged, roads_.size(), stubs);
 }
 int PedNav::neighbours(PedNodeRef r, PedNeighbour* out, int max) const {
   if (!rp_ || !rp_->validPedNode(r.area, r.node)) return 0;
