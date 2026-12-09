@@ -4812,6 +4812,8 @@ static void syncCursor() {
 
 // Gameplay mouse look: the cursor is detached from the mouse (and hidden by syncCursor).
 static void setCapture(bool on) {
+  // Never capture in the background (e.g. a loading screen finishing after Cmd-Tab): click to capture.
+  if (on && !(NSApp.active && gView.window.keyWindow)) on = false;
   if (on != gCaptured) {
     gCaptured = on;
     CGAssociateMouseAndMouseCursorPosition(on ? false : true);
