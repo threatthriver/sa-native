@@ -13,7 +13,7 @@ Order is by visual and playable payoff. `[x]` = done and verified, `[ ]` = not s
 2. [x] Animated water with waves, sky reflection and sun glint (shoreline fade still to do)
 3. [x] Sun, moon and stars, clouds
 4. [x] Skinned character: skeleton, bone weights, `ped.ifp` animations (idle, walk, run, sprint, jump, fall, land) with cross-fades
-5. [x] Soft blob shadow under the player (real shadow maps still to do)
+5. [x] Soft blob shadow under the player + 2048² sun shadow map (±40 m, 3x3 PCF, alpha-tested casters; GPU 5.7 ms at Grove St)
 6. [x] Grass tufts from the game's grass models, placed on grass-type ground (collision surface ids) and on green lawn areas of the radar map
 7. [x] HUD: clock, rotating minimap from the 144 radar tiles with player arrow and north marker, coordinates
 
@@ -43,7 +43,7 @@ Order is by visual and playable payoff. `[x]` = done and verified, `[ ]` = not s
   surface types, the game's txgrass textures on grass{slot}_{model} meshes); lawns keep the radar-gated
   grass. Bushes, rocks, cacti and trees from `procobj.dat` (95 rules) scattered on P_* surfaces
   around the player. Still missing: collision for procedural objects, wind bending.
-- [ ] Shoreline fade on water, real shadow maps
+- [ ] Shoreline fade on water
 - [ ] Ped variety: load more of the generic ped models (needed for pedestrians anyway)
 
 ## Later

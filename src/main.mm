@@ -110,6 +110,8 @@ struct FrameU {
   float camFwd[4];
   float camRight[4];
   float camUp[4];
+  Mat4 lightViewProj;
+  float shadowParams[4];
 };
 
 struct DrawU {
@@ -220,7 +222,13 @@ class Renderer {
  public:
   id<MTLDevice> device;
   id<MTLCommandQueue> queue;
-  id<MTLRenderPipelineState> opaquePso, blendPso, waterPso, shadowPso, skyPso;
+  id<MTLRenderPipelineState> opaquePso, blendPso, waterPso, shadowPso, skyPso, shadowCastPso, shadowCastAlphaPso;
+  bool shadowsOn = true;
+  float lastShadowStrength = 0;
+  id<MTLDepthStencilState> shadowDepth;
+  id<MTLTexture> shadowMap;
+  static constexpr int kShadowRes = 2048;
+  static constexpr float kShadowExtent = 40.f;  // half-size of the sun shadow map in metres
   id<MTLDepthStencilState> depthWrite, depthRead, depthOff;
   id<MTLSamplerState> samplers[9];
   id<MTLTexture> white;
@@ -411,6 +419,26 @@ class Renderer {
     waterPso = [device newRenderPipelineStateWithDescriptor:pd error:&e];
     pd.fragmentFunction = [lib newFunctionWithName:@"fshadow"];
     shadowPso = [device newRenderPipelineStateWithDescriptor:pd error:&e];
+    {
+      MTLRenderPipelineDescriptor* cd = [MTLRenderPipelineDescriptor new];
+      cd.vertexFunction = [lib newFunctionWithName:@"vshadowcast"];
+      cd.vertexDescriptor = vd;
+      cd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+      shadowCastPso = [device newRenderPipelineStateWithDescriptor:cd error:&e];
+      cd.fragmentFunction = [lib newFunctionWithName:@"fshadowcast"];
+      shadowCastAlphaPso = [device newRenderPipelineStateWithDescriptor:cd error:&e];
+      MTLDepthStencilDescriptor* sdd = [MTLDepthStencilDescriptor new];
+      sdd.depthCompareFunction = MTLCompareFunctionLess;
+      sdd.depthWriteEnabled = YES;
+      shadowDepth = [device newDepthStencilStateWithDescriptor:sdd];
+      MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                    width:kShadowRes
+                                                                                   height:kShadowRes
+                                                                                mipmapped:NO];
+      td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+      td.storageMode = MTLStorageModePrivate;
+      shadowMap = [device newTextureWithDescriptor:td];
+    }
     MTLRenderPipelineDescriptor* sd = [MTLRenderPipelineDescriptor new];
     sd.vertexFunction = [lib newFunctionWithName:@"vsky"];
     sd.fragmentFunction = [lib newFunctionWithName:@"fsky"];
@@ -436,7 +464,7 @@ class Renderer {
       hd.fragmentFunction = [lib newFunctionWithName:@"fhudimg"];
       hudImgPso = [device newRenderPipelineStateWithDescriptor:hd error:&e];
     }
-    if (!opaquePso || !blendPso || !waterPso || !shadowPso || !skyPso || !hudTextPso || !hudSolidPso || !hudMapPso || !hudImgPso) {
+    if (!opaquePso || !blendPso || !waterPso || !shadowPso || !skyPso || !shadowCastPso || !shadowCastAlphaPso || !shadowMap || !hudTextPso || !hudSolidPso || !hudMapPso || !hudImgPso) {
       err = "pipeline creation failed";
       return false;
     }
@@ -2844,6 +2872,117 @@ class Renderer {
   }
 
   // Encodes one frame into the given pass. Returns the number of models still waiting to load.
+  // Sun shadow map: an orthographic depth render from the sun, centred on the player and snapped to whole
+  // texels so the edges don't crawl as he moves. Fills fu.lightViewProj / fu.shadowParams.
+  void encodeShadowMap(id<MTLCommandBuffer> cb, FrameU& fu) {
+    fu.lightViewProj = {{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};
+    fu.shadowParams[0] = fu.shadowParams[1] = fu.shadowParams[2] = fu.shadowParams[3] = 0;
+    float L[3] = {atmos.sunDir[0], atmos.sunDir[1], atmos.sunDir[2]};
+    float strength = 0.55f * std::clamp((L[2] - 0.05f) / 0.15f, 0.f, 1.f);
+    if (!shadowsOn || !walkMode || strength <= 0) return;
+    float ll = std::sqrt(L[0] * L[0] + L[1] * L[1] + L[2] * L[2]);
+    for (float& v : L) v /= ll;
+    float f[3] = {-L[0], -L[1], -L[2]};  // light travel direction
+    float rx = f[1], ry = -f[0], rl = std::sqrt(rx * rx + ry * ry);  // right = f x Z
+    if (rl < 1e-3f) rx = 1, ry = 0, rl = 1;
+    rx /= rl, ry /= rl;
+    float r[3] = {rx, ry, 0};
+    float u[3] = {r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]};
+    const float ext = kShadowExtent, range = 240.f, texel = 2 * ext / kShadowRes;
+    sa::V3 c = driving ? activeCar.pos : player.pos;
+    float cr = std::round((r[0] * c.x + r[1] * c.y + r[2] * c.z) / texel) * texel;
+    float cu = std::round((u[0] * c.x + u[1] * c.y + u[2] * c.z) / texel) * texel;
+    float cf = f[0] * c.x + f[1] * c.y + f[2] * c.z;
+    Mat4 m{};
+    for (int k = 0; k < 3; k++) {
+      m.m[k * 4 + 0] = r[k] / ext;
+      m.m[k * 4 + 1] = u[k] / ext;
+      m.m[k * 4 + 2] = f[k] / range;
+    }
+    m.m[12] = -cr / ext, m.m[13] = -cu / ext, m.m[14] = 0.5f - cf / range, m.m[15] = 1;
+    fu.lightViewProj = m;
+    fu.shadowParams[0] = strength;
+    fu.shadowParams[1] = 1.0f / kShadowRes;
+
+    MTLRenderPassDescriptor* sp = [MTLRenderPassDescriptor renderPassDescriptor];
+    sp.depthAttachment.texture = shadowMap;
+    sp.depthAttachment.loadAction = MTLLoadActionClear;
+    sp.depthAttachment.storeAction = MTLStoreActionStore;
+    sp.depthAttachment.clearDepth = 1.0;
+    id<MTLRenderCommandEncoder> se = [cb renderCommandEncoderWithDescriptor:sp];
+    [se setDepthStencilState:shadowDepth];
+    [se setCullMode:MTLCullModeNone];
+    [se setDepthBias:0.0002f slopeScale:2.0f clamp:0.004f];
+    [se setVertexBytes:&m length:sizeof m atIndex:1];
+    id<MTLRenderPipelineState> curPso = nil;
+    auto cast = [&](const GpuModel& gm, const Mat4& model, id<MTLBuffer> vb) {
+      DrawU du;
+      du.model = model;
+      [se setVertexBuffer:vb offset:0 atIndex:0];
+      [se setVertexBytes:&du length:sizeof du atIndex:2];
+      for (const GpuSub& sub : gm.subs) {
+        if (sub.blend) continue;
+        id<MTLRenderPipelineState> want = sub.alphaTest ? shadowCastAlphaPso : shadowCastPso;
+        if (want != curPso) [se setRenderPipelineState:want], curPso = want;
+        if (sub.alphaTest) {
+          [se setFragmentTexture:sub.tex atIndex:0];
+          [se setFragmentSamplerState:samplers[sub.sampler] atIndex:0];
+        }
+        [se drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                       indexCount:sub.count
+                        indexType:MTLIndexTypeUInt32
+                      indexBuffer:gm.ib
+                indexBufferOffset:(NSUInteger)sub.first * 4];
+      }
+    };
+    // Anything whose bounding sphere reaches the map's footprint (with slack for tall casters).
+    auto inFootprint = [&](float x, float y, float z, float rad) {
+      float pr = r[0] * x + r[1] * y + r[2] * z - cr, pu = u[0] * x + u[1] * y + u[2] * z - cu;
+      return std::fabs(pr) < ext + rad && std::fabs(pu) < ext + rad;
+    };
+    for (size_t i = 0; i < world.instances.size(); i++) {
+      const sa::Instance& in = world.instances[i];
+      if (in.drawDist <= 0 || in.isLod) continue;
+      float dx = in.pos[0] - c.x, dy = in.pos[1] - c.y;
+      if (dx * dx + dy * dy > 250.f * 250.f) continue;
+      auto it = models.find(in.defId);
+      if (it == models.end() || it->second.state != 1) continue;
+      const GpuModel& gm = it->second;
+      if (!world.timeVisible(world.defs[in.defId])) continue;
+      float wc[3];
+      for (int k = 0; k < 3; k++) wc[k] = in.pos[k] + in.rot[k] * gm.center[0] + in.rot[3 + k] * gm.center[1] + in.rot[6 + k] * gm.center[2];
+      if (!inFootprint(wc[0], wc[1], wc[2], gm.radius * 1.8f)) continue;
+      Mat4 mm = {{in.rot[0], in.rot[1], in.rot[2], 0, in.rot[3], in.rot[4], in.rot[5], 0, in.rot[6], in.rot[7], in.rot[8], 0,
+                  in.pos[0], in.pos[1], in.pos[2], 1}};
+      cast(gm, mm, gm.vb);
+    }
+    auto carCast = [&](const ParkedCar& pc) {
+      auto it = models.find(pc.id);
+      if (it == models.end() || it->second.state != 1 || !inFootprint(pc.pos[0], pc.pos[1], pc.pos[2], 4.f)) return;
+      float cc = std::cos(pc.angle), ss = std::sin(pc.angle);
+      Mat4 mm = {{cc, ss, 0, 0, -ss, cc, 0, 0, 0, 0, 1, 0, pc.pos[0], pc.pos[1], pc.pos[2], 1}};
+      cast(it->second, mm, it->second.vb);
+    };
+    for (auto& kv : parked) carCast(kv.second);
+    for (auto& tc : traffic) carCast(tc.car);
+    if (driving) {
+      auto it = models.find(activeCar.defId);
+      if (it != models.end() && it->second.state == 1) {
+        Mat4 mm;
+        activeCar.modelMatrix(mm.m);
+        cast(it->second, mm, it->second.vb);
+      }
+    }
+    auto charCast = [&](const CharInstance& ci, const sa::V3& pos, float heading) {
+      if (!ci.tpl || !inFootprint(pos.x, pos.y, pos.z, 2.f)) return;
+      float a = heading - 1.5707963f, cc = std::cos(a), ss = std::sin(a);
+      Mat4 mm = {{cc, ss, 0, 0, -ss, cc, 0, 0, 0, 0, 1, 0, pos.x, pos.y, pos.z - ci.minZ, 1}};
+      for (size_t i = 0; i < ci.tpl->parts.size(); i++) cast(ci.tpl->parts[i]->gpu, mm, ci.vb[i][ci.ring]);
+    };
+    if (!driving) charCast(playerChar, player.pos, player.heading);
+    for (auto& pp : peds) charCast(pp->ch, pp->body.pos, pp->body.heading);
+    [se endEncoding];
+  }
   void encode(id<MTLCommandBuffer> cb, MTLRenderPassDescriptor* rp, float aspect, double loadBudgetMs) {
     if (inMenu) {
       encodeMenu(cb, rp);
@@ -2917,11 +3056,14 @@ class Renderer {
       fu.camFwd[3] = fu.camRight[3] = fu.camUp[3] = 0;
     }
 
+    encodeShadowMap(cb, fu);
+    lastShadowStrength = fu.shadowParams[0];
     rp.colorAttachments[0].loadAction = MTLLoadActionClear;
     rp.depthAttachment.loadAction = MTLLoadActionClear;
     rp.depthAttachment.clearDepth = 0.0;
     rp.depthAttachment.storeAction = MTLStoreActionDontCare;
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    [enc setFragmentTexture:shadowMap atIndex:1];
 
     [enc setRenderPipelineState:skyPso];
     [enc setDepthStencilState:depthOff];
@@ -3142,6 +3284,7 @@ class Renderer {
       float height = std::max(0.f, cp.z - gz);
       float rad = 0.9f * (1.f - std::min(height, 8.f) * 0.05f);
       float alpha = (0.28f + 0.42f * atmos.day) * (1.f - std::min(height, 8.f) / 10.f);
+      if (lastShadowStrength > 0) alpha *= 0.45f;  // the shadow map draws the body's shadow; keep a soft contact blob
       sa::Vertex q[4];
       for (int i = 0; i < 4; i++) {
         float sx = (i & 1) ? 1.f : -1.f, sy = (i & 2) ? 1.f : -1.f;

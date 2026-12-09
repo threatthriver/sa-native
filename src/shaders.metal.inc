@@ -23,6 +23,8 @@ struct Frame {
   float4 camFwd;
   float4 camRight;    // pre-scaled by tan(fov/2)*aspect
   float4 camUp;       // pre-scaled by tan(fov/2)
+  float4x4 lightViewProj;  // sun shadow map (orthographic, 0..1 depth)
+  float4 shadowParams;     // x strength (0 = off), y texel size in uv
 };
 
 struct Draw {
@@ -60,8 +62,35 @@ float3 applyFog(float3 rgb, float3 world, constant Frame& f) {
   return mix(rgb, f.fogColor.rgb, fog);
 }
 
+// Fraction of the sun hidden at this point: 0 lit .. 1 in shadow (3x3 PCF on the sun shadow map).
+float sunShadow(float3 world, constant Frame& f, depth2d<float> sm) {
+  if (f.shadowParams.x <= 0.0) return 0.0;
+  float4 p = f.lightViewProj * float4(world, 1.0);
+  float2 uv = float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+  if (any(uv < 0.0) || any(uv > 1.0) || p.z >= 1.0) return 0.0;
+  constexpr sampler cs(coord::normalized, filter::linear, address::clamp_to_edge, compare_func::less);
+  float lit = 0.0, t = f.shadowParams.y;
+  for (int y = -1; y <= 1; y++)
+    for (int x = -1; x <= 1; x++) lit += sm.sample_compare(cs, uv + float2(x, y) * t, p.z - 0.0015);
+  float2 e = smoothstep(0.0, 0.08, uv) * smoothstep(0.0, 0.08, 1.0 - uv);  // fade out at the map's edge
+  return (1.0 - lit / 9.0) * e.x * e.y;
+}
+
+struct SCOut { float4 pos [[position]]; float2 uv; };
+vertex SCOut vshadowcast(VIn in [[stage_in]], constant float4x4& lvp [[buffer(1)]], constant Draw& d [[buffer(2)]]) {
+  SCOut o;
+  o.pos = lvp * (d.model * float4(in.pos, 1.0));
+  o.uv = in.uv;
+  return o;
+}
+// Cut-out materials (leaves, fences) cast their alpha shape instead of a solid quad.
+fragment void fshadowcast(SCOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]]) {
+  if (tex.sample(smp, in.uv).a < 0.45) discard_fragment();
+}
+
 fragment float4 fmain(VOut in [[stage_in]], constant Frame& f [[buffer(1)]], constant Draw& d [[buffer(2)]],
-                      texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]]) {
+                      texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]],
+                      depth2d<float> shadowMap [[texture(1)]]) {
   float4 t = tex.sample(smp, in.uv);
   float4 c = t * d.matColor;
   if (d.flags.y != 0 && c.a < 0.45) discard_fragment();
@@ -74,6 +103,7 @@ fragment float4 fmain(VOut in [[stage_in]], constant Frame& f [[buffer(1)]], con
     float3 n = normalize(in.nrm);
     light = tint * (0.5 + 0.6 * abs(dot(n, L)));
   }
+  light *= 1.0 - f.shadowParams.x * sunShadow(in.world, f, shadowMap);
   float3 rgb = c.rgb * light;
   if (d.flags.z == 1) {
     // Vehicle paint: sky reflection by Fresnel plus a sun highlight.
