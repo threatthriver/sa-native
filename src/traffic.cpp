@@ -501,9 +501,10 @@ bool TrafficSim::leader(const TrafficAgent& a, const std::vector<TrafficAgent*>&
   gap = 1e9f;
   bool found = false;
   int n = (int)a.path.size();
+  // Path heights come from the nodes; correct them by how far our own ground is off.
+  float zBias = n ? a.groundZ - a.path[std::min(a.pathIdx, n - 1)].z : 0.f;
   auto test = [&](float bx, float by, float bz, float bhw, float bhl, float bang, float bvx, float bvy, float margin, float standGap,
                   uint32_t buid, int bkind) {
-    if (std::fabs(bz - a.groundZ) > 3.5f) return;  // on a bridge above or a road below
     float dx = bx - a.x, dy = by - a.y;
     float reach = range + a.halfL + bhl + 2.f;
     if (dx * dx + dy * dy > reach * reach) return;
@@ -520,6 +521,9 @@ bool TrafficSim::leader(const TrafficAgent& a, const std::vector<TrafficAgent*>&
     }
     if (bi < 0) return;
     const TrafficPathPt &p = a.path[bi], &q = a.path[bi + 1];
+    // On a bridge above our road or a road below it (steep hills are fine: compared with our
+    // path's height there, not with ours).
+    if (std::fabs(bz - (p.z + (q.z - p.z) * bt + zBias)) > 3.5f) return;
     float sB = p.s + (q.s - p.s) * bt;
     if (sB < a.pathS - 0.05f) return;  // level with or behind our centre: not in front of us
     if (buid && sB < a.pathS + 0.05f && buid > a.uid) return;
@@ -765,13 +769,13 @@ bool TrafficSim::trySpawn(const TrafficView& view, bool initial, const std::vect
       if (initial ? dd < 15.f : (dd < 125.f && visible(view, x, y, z + 1.f, 3.f))) continue;
       bool clear = true;
       for (const TrafficAgent* c : cars)
-        if (sq(c->x - x) + sq(c->y - y) < sq(12.f) && std::fabs(c->groundZ - z) < 4.f) {
+        if (sq(c->x - x) + sq(c->y - y) < sq(12.f) && std::fabs(c->groundZ - z) < 4.f + 0.6f * std::hypot(c->x - x, c->y - y)) {
           clear = false;
           break;
         }
       for (const TrafficObstacle& o : obst) {
         float lim = o.kind == 2 ? 4.f : (o.kind == 1 ? 18.f : 6.5f);
-        if (clear && sq(o.x - x) + sq(o.y - y) < lim * lim && std::fabs(o.z - z) < 4.f) clear = false;
+        if (clear && sq(o.x - x) + sq(o.y - y) < lim * lim && std::fabs(o.z - z) < 4.f + 0.6f * std::hypot(o.x - x, o.y - y)) clear = false;
       }
       if (!clear) continue;
       a.x = x, a.y = y, a.angle = std::atan2(-tx, ty), a.groundZ = z, a.groundKnown = false;
