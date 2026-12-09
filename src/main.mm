@@ -2543,10 +2543,13 @@ class Renderer {
       a.wheelbase = std::clamp(1.16f * a.halfL, 2.2f, 4.6f);
     }
     syncPtrs();
-    int target = trafficSim.targetCount(clockHours, player.pos.x, player.pos.y);
+    int target = trafficSim.targetCount(clockHours, player.pos.x, player.pos.y), near = 0;
+    for (auto& tc : traffic)  // cars driving off into the distance in view don't count
+      near += (tc.car.pos[0] - player.pos.x) * (tc.car.pos[0] - player.pos.x) + (tc.car.pos[1] - player.pos.y) * (tc.car.pos[1] - player.pos.y) <
+              160.f * 160.f;
     trafficSpawnTimer -= dt;
     int tries = populateNow ? 80 : 3;
-    while ((int)traffic.size() < target && (populateNow || trafficSpawnTimer <= 0) && tries-- > 0) {
+    while (near < target && (int)traffic.size() < target + 6 && (populateNow || trafficSpawnTimer <= 0) && tries-- > 0) {
       sa::TrafficAgent a;
       if (!trafficSim.trySpawn(view, populateNow, trafficPtrs, trafficObst, timeSeconds, a)) continue;
       auto names = pop.groupNames(pop.carGroups, "CASUAL_POOR", std::max(1, pop.cityAt(a.x, a.y)));
@@ -2567,7 +2570,7 @@ class Renderer {
       tc.speed = a.speed;
       tc.ai = std::move(a);
       traffic.push_back(std::move(tc));
-      trafficSim.stats.spawns++;
+      trafficSim.stats.spawns++, near++;
       syncPtrs();
       trafficSpawnTimer = 0.3f;
     }

@@ -823,7 +823,7 @@ bool TrafficSim::trySpawn(const TrafficView& view, bool initial, const std::vect
 bool TrafficSim::shouldDespawn(const TrafficAgent& a, const TrafficView& v) {
   float d = std::hypot(a.x - v.px, a.y - v.py);
   bool vis = visible(v, a.x, a.y, a.groundZ + 1.f, 3.f);
-  bool go = d > 260.f || (d > 155.f && !vis) || ((a.lost || a.atDeadEnd || a.stillT > 60.f) && !vis && d > 25.f);
+  bool go = d > 330.f || (d > 155.f && !vis) || ((a.lost || a.atDeadEnd || a.stillT > 60.f) && !vis && d > 25.f);
   if (go) {
     stats.despawns++;
     if (vis) stats.despawnsInView++, stats.viewDespawnMinDist = std::min(stats.viewDespawnMinDist, d);
@@ -1002,6 +1002,11 @@ void TrafficSim::stepCar(TrafficAgent& a, const std::vector<TrafficAgent*>& cars
   }
   a.speed = vNew;
   a.stillT = vNew < 0.1f ? a.stillT + dt : 0.f;
+  if (logOn && a.stillT >= 20.f && a.stillT - dt < 20.f) {
+    stats.stuck20++;
+    std::fprintf(stderr, "traffic stuck 20 s: car %u at %.1f %.1f why %d (lead kind %d gap %.1f, stop %.1f), claims %u %u\n", a.uid, a.x, a.y, a.why,
+                 leadKind, gap, stopAt < 1e8f ? stopAt - front : -1.f, a.claims[0], a.claims[1]);
+  }
 
   // Kinematic bicycle: the rear axle follows the heading, yaw rate = v / wheelbase * tan(steer).
   float vm = 0.5f * (v + vNew);
@@ -1106,6 +1111,7 @@ void TrafficSim::report() const {
                s.minGap > 1e8f ? -1.f : s.minGap, s.overlapFrames, s.overlapPairs, s.playerOverlapFrames, s.parkedOverlapFrames);
   std::fprintf(stderr, "trafficlog player car: in a car's way %ld car-frames (braking for it), closest bumper gap %.2f m\n", s.playerYieldFrames,
                s.playerMinGap > 1e8f ? -1.f : s.playerMinGap);
+  std::fprintf(stderr, "trafficlog stuck: %d cars stood still for 20 s or more\n", s.stuck20);
   std::fprintf(stderr, "trafficlog junctions: %d passed, red-light violations %d, stops at red %d\n", s.junctions, s.redViolations, s.redStops);
   std::fprintf(stderr, "trafficlog speeds: mean %.1f m/s (%.0f km/h) while moving, max %.1f m/s; max lateral accel %.2f m/s2, max braking %.2f m/s2, hard-brake car-frames %ld\n",
                s.speedN ? s.speedSum / s.speedN : 0.0, s.speedN ? s.speedSum / s.speedN * 3.6 : 0.0, s.speedMax, s.maxLatAcc, s.maxDecel,
