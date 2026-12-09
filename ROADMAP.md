@@ -39,7 +39,10 @@ Order is by visual and playable payoff. `[x]` = done and verified, `[ ]` = not s
   Save Game page; Start Game > Load Game lists the slots (zone + date). Saves are text files in
   ~/Library/Application Support/SANative/GTASAsf1-8.txt (position, heading, camera, time, health,
   armour, money, wanted). Other safehouses still to add.
-- [ ] Grass density and type per ground surface from `plants.dat`, plus trees and bushes from `procobj.dat`
+- [x] Grass type, colour, size and density per ground surface from `plants.dat` (63 covers on 39
+  surface types, the game's txgrass textures on grass{slot}_{model} meshes); lawns keep the radar-gated
+  grass. Bushes, rocks, cacti and trees from `procobj.dat` (95 rules) scattered on P_* surfaces
+  around the player. Still missing: collision for procedural objects, wind bending.
 - [ ] Shoreline fade on water, real shadow maps
 - [ ] Ped variety: load more of the generic ped models (needed for pedestrians anyway)
 

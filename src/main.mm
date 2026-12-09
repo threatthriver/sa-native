@@ -293,9 +293,38 @@ class Renderer {
   // Grass tufts scattered on grass-type ground around the player.
   struct Tuft {
     float x, y, z, rot, scale;
-    uint8_t variant;
+    uint8_t variant;  // mesh: 0-3 lawn grass, 4 + slot*4 + model = plants.dat plant
     bool valid;
+    uint8_t group = 8;  // texture batch: slot*4 + uvoff (txgrass), 8 = lawn grass (gras07si)
+    float scaleZ = 0;   // 0 = same as scale
+    uint8_t col[3] = {0, 0, 0};  // plants.dat colour; 0,0,0 = lawn shading
   };
+  // plants.dat: up to 3 plant covers per surface type.
+  struct PlantDef {
+    uint8_t slot = 0, model = 0, uv = 0;
+    float r = 1, g = 1, b = 1, inten = 1, varI = 0, sxy = 1, sz = 1, varXY = 0, varZ = 0, density = 0;
+  };
+  std::vector<PlantDef> plantDefs[256];
+  float plantDensity[256] = {0};
+  std::vector<std::string> surfNames;  // surfinfo.dat order = collision surface id
+  __strong id<MTLTexture> plantTex[8];
+  int plantSampler[8] = {0};
+  uint32_t grassGroupFirst[9] = {0}, grassGroupCount[9] = {0};
+  // procobj.dat: bushes, rocks, cacti and trees scattered on P_* surfaces. They live in a fixed pool of
+  // slots at the end of world.instances (unused slots have drawDist 0), so the normal culling draws them.
+  struct ProcRule {
+    int defId = 0;
+    float spacing = 10, minRot = 0, maxRot = 360, minS = 1, maxS = 1, minSZ = 1, maxSZ = 1, zMin = 0, zMax = 0;
+    bool align = false;
+  };
+  std::vector<ProcRule> procRules;
+  std::vector<int> procBySurf[256];
+  static constexpr int kProcSlots = 6000;
+  size_t procBase = 0;
+  std::vector<int> procFree;
+  std::unordered_map<int64_t, int> procCells;  // cell -> slot (-1 = nothing here)
+  int procFrame = 0;
+  double scatterMaxMs = 0, procMaxMs = 0, scatterSumMs = 0;  // grass + procobj update cost (bench report)
   std::unordered_map<int64_t, Tuft> tufts;
   std::vector<sa::ModelData> grassModels;
   uint8_t grassSurf[256] = {0};
@@ -447,6 +476,7 @@ class Renderer {
     if (!atmosphere.load(sa::resolvePath(dataDir, "data/timecyc.dat"))) std::fprintf(stderr, "warning: timecyc.dat\n");
     initPopulation(dataDir);
     initGrass(dataDir);
+    initProcObjs(dataDir);
     initCharacter(dataDir);
     initHud(dataDir);
     return true;
@@ -477,6 +507,7 @@ class Renderer {
         line = sa::trim(line);
         if (line.empty() || line[0] == ';' || line[0] == '#') continue;
         auto f = sa::splitFields(line);
+        if (!f.empty()) surfNames.push_back(f[0]);
         if (id < 256 && !f.empty() &&
             (f[0].rfind("GRASS", 0) == 0 || f[0].rfind("GOLFGRASS", 0) == 0 || f[0].rfind("P_GRASS", 0) == 0))
           grassSurf[id] = 1;
@@ -503,9 +534,179 @@ class Renderer {
         grassTex = makeTexture(t);
         grassSampler = samplerIndex(t.addrU, t.addrV);
       }
-    if (!grassTex || grassModels.empty()) grassModels.clear();
+    if (!grassTex || grassModels.empty()) {
+      grassModels.clear();
+      return;
+    }
+    // plants.dat plants: meshes grass{slot}_{model+1}, textures txgrass{slot}_{uvoff}; the game binds the
+    // slot texture onto the mesh instead of the mesh's own material texture.
+    bool plantsOk = true;
+    for (int sl = 0; sl < 2; sl++)
+      for (int mo = 0; mo < 4; mo++) {
+        std::string d;
+        sa::ModelData m;
+        std::string n = "models/grass/grass" + std::to_string(sl) + "_" + std::to_string(mo + 1) + ".dff";
+        if (!sa::readFile(sa::resolvePath(dataDir, n), d) || !sa::parseDff({(const uint8_t*)d.data(), d.size()}, m))
+          plantsOk = false;
+        for (auto& v : m.verts) v.nx = 0, v.ny = 0, v.nz = 1;
+        grassModels.push_back(std::move(m));
+      }
+    for (auto& t : list)
+      if (t.name.size() == 10 && t.name.rfind("txgrass", 0) == 0) {
+        int sl = t.name[7] - '0', uv = t.name[9] - '0';
+        if (sl >= 0 && sl < 2 && uv >= 0 && uv < 4) {
+          plantTex[sl * 4 + uv] = makeTexture(t);
+          plantSampler[sl * 4 + uv] = samplerIndex(t.addrU, t.addrV);
+        }
+      }
+    for (auto& t : plantTex) plantsOk = plantsOk && t;
+    std::string pd;
+    int rows = 0;
+    if (plantsOk && sa::readFile(sa::resolvePath(dataDir, "data/plants.dat"), pd)) {
+      std::stringstream ss(pd);
+      std::string line;
+      while (std::getline(ss, line)) {
+        line = sa::trim(line);
+        if (line.empty() || line[0] == ';') continue;
+        auto f = sa::splitFields(line);
+        if (f.size() < 18) continue;
+        auto it = std::find(surfNames.begin(), surfNames.end(), f[0]);
+        if (it == surfNames.end() || it - surfNames.begin() >= 256) continue;
+        int sid = (int)(it - surfNames.begin());
+        auto num = [&](int i) { return (float)std::atof(f[i].c_str()); };
+        PlantDef p;
+        p.slot = (uint8_t)std::clamp((int)num(2), 0, 1);
+        p.model = (uint8_t)std::clamp((int)num(3), 0, 3);
+        p.uv = (uint8_t)std::clamp((int)num(4), 0, 3);
+        p.r = num(5) / 255.f, p.g = num(6) / 255.f, p.b = num(7) / 255.f;
+        p.inten = num(8) / 255.f, p.varI = num(9) / 255.f;
+        p.sxy = num(11), p.sz = num(12), p.varXY = num(13), p.varZ = num(14);
+        p.density = num(17);
+        if (p.density <= 0 || plantDefs[sid].size() >= 3) continue;
+        plantDefs[sid].push_back(p);
+        plantDensity[sid] += p.density;
+        rows++;
+      }
+    }
+    int surfs = 0;
+    for (auto& v : plantDefs) surfs += !v.empty();
+    std::fprintf(stderr, "plants: %d covers on %d surface types\n", rows, surfs);
   }
 
+  void initProcObjs(const std::string& dataDir) {
+    std::string text;
+    if (!sa::readFile(sa::resolvePath(dataDir, "data/procobj.dat"), text)) return;
+    std::unordered_map<std::string, int> byName;
+    for (auto& kv : world.defs) {
+      std::string n = kv.second.model;
+      for (auto& ch : n) ch = (char)std::tolower((unsigned char)ch);
+      byName[n] = kv.first;
+    }
+    std::stringstream ss(text);
+    std::string line;
+    int missing = 0;
+    while (std::getline(ss, line)) {
+      line = sa::trim(line);
+      if (line.empty() || line[0] == '#') continue;
+      auto f = sa::splitFields(line);
+      if (f.size() < 14) continue;
+      auto sit = std::find(surfNames.begin(), surfNames.end(), f[0]);
+      std::string obj = f[1];
+      for (auto& ch : obj) ch = (char)std::tolower((unsigned char)ch);
+      auto oit = byName.find(obj);
+      if (sit == surfNames.end() || sit - surfNames.begin() >= 256 || oit == byName.end()) {
+        missing++;
+        continue;
+      }
+      auto num = [&](int i) { return (float)std::atof(f[i].c_str()); };
+      ProcRule r;
+      r.defId = oit->second;
+      r.spacing = std::max(1.f, num(2));
+      r.minRot = num(4), r.maxRot = num(5), r.minS = num(6), r.maxS = num(7), r.minSZ = num(8), r.maxSZ = num(9);
+      r.zMin = num(10), r.zMax = num(11);
+      r.align = num(12) != 0;
+      procBySurf[sit - surfNames.begin()].push_back((int)procRules.size());
+      procRules.push_back(r);
+    }
+    procBase = world.instances.size();
+    sa::Instance blank;
+    blank.drawDist = 0;
+    std::fill(blank.pos, blank.pos + 3, 0.f);
+    std::fill(blank.rot, blank.rot + 9, 0.f);
+    world.instances.resize(procBase + kProcSlots, blank);
+    for (int i = kProcSlots - 1; i >= 0; i--) procFree.push_back(i);
+    std::fprintf(stderr, "procobj: %zu rules (%d skipped), %d slots\n", procRules.size(), missing, kProcSlots);
+  }
+  // Scatters procobj.dat objects on the ground around the player: 4 m cells, each hashed so the same spot
+  // always gets the same object; each rule's chance per cell is cell area / spacing^2.
+  void updateProcObjs(int budget) {
+    if (procRules.empty()) return;
+    const float cell = 4.f, R = 110.f;
+    sa::V3 c = player.pos;
+    int cx = (int)std::floor(c.x / cell), cy = (int)std::floor(c.y / cell), rr = (int)(R / cell) + 1;
+    int rays = 0;
+    for (int ring = 0; ring <= rr && rays < budget; ring++)
+      for (int dx = -ring; dx <= ring && rays < budget; dx++)
+        for (int dy = -ring; dy <= ring && rays < budget; dy++) {
+          if (std::max(std::abs(dx), std::abs(dy)) != ring || dx * dx + dy * dy > rr * rr) continue;
+          int ix = cx + dx, iy = cy + dy;
+          int64_t key = ((int64_t)ix << 32) ^ (uint32_t)iy;
+          if (procCells.count(key)) continue;
+          int& slot = procCells[key];
+          slot = -1;
+          uint64_t h = hash64((uint64_t)key ^ 0xC0FFEE123ULL);
+          auto fr = [&](int sh) { return ((h >> sh) & 0xFFFF) / 65535.0f; };
+          float x = (ix + fr(0)) * cell, y = (iy + fr(16)) * cell;
+          rays++;
+          sa::Hit hit = collision.raycast({x, y, c.z + 60.f}, {x, y, c.z - 60.f});
+          if (!hit.hit || procBySurf[hit.material].empty() || procFree.empty()) continue;
+          float pick = fr(32);
+          const ProcRule* rule = nullptr;
+          for (int ri : procBySurf[hit.material]) {
+            float p = cell * cell / (procRules[ri].spacing * procRules[ri].spacing);
+            if ((pick -= p) < 0) {
+              rule = &procRules[ri];
+              break;
+            }
+          }
+          if (!rule) continue;
+          uint64_t h2 = hash64(h);
+          auto f2 = [&](int sh) { return ((h2 >> sh) & 0xFFFF) / 65535.0f; };
+          float yaw = (rule->minRot + (rule->maxRot - rule->minRot) * f2(0)) * 0.0174533f;
+          float sxy = rule->minS + (rule->maxS - rule->minS) * f2(16);
+          float sz = rule->minSZ + (rule->maxSZ - rule->minSZ) * f2(32);
+          float gz = c.z + 60.f - hit.t * 120.f;
+          sa::V3 up = rule->align ? hit.normal : sa::V3{0, 0, 1};
+          float tx = std::cos(yaw), ty = std::sin(yaw);
+          float d = tx * up.x + ty * up.y;
+          float ax = tx - up.x * d, ay = ty - up.y * d, az = -up.z * d;
+          float al = std::sqrt(ax * ax + ay * ay + az * az);
+          ax /= al, ay /= al, az /= al;
+          float bx = up.y * az - up.z * ay, by = up.z * ax - up.x * az, bz = up.x * ay - up.y * ax;  // up x a
+          slot = procFree.back();
+          procFree.pop_back();
+          sa::Instance& in = world.instances[procBase + slot];
+          in.defId = rule->defId;
+          in.pos[0] = x, in.pos[1] = y, in.pos[2] = gz + rule->zMin + (rule->zMax - rule->zMin) * f2(48);
+          float rot[9] = {ax * sxy, ay * sxy, az * sxy, bx * sxy, by * sxy, bz * sxy, up.x * sz, up.y * sz, up.z * sz};
+          std::copy(rot, rot + 9, in.rot);
+          in.drawDist = std::max(40.f, world.defs[rule->defId].drawDist);
+        }
+    if (++procFrame % 60 == 0)
+      for (auto it = procCells.begin(); it != procCells.end();) {
+        int64_t key = it->first;
+        float px = ((int32_t)(key >> 32) + 0.5f) * cell, py = ((int32_t)(uint32_t)key + 0.5f) * cell;
+        if ((px - c.x) * (px - c.x) + (py - c.y) * (py - c.y) > (R + 30) * (R + 30)) {
+          if (it->second >= 0) {
+            world.instances[procBase + it->second].drawDist = 0;
+            procFree.push_back(it->second);
+          }
+          it = procCells.erase(it);
+        } else {
+          ++it;
+        }
+      }
+  }
   // True when the radar map shows green (park or lawn) at this world position.
   bool radarGreen(float x, float y) const {
     if (radarPx.empty()) return true;
@@ -541,14 +742,40 @@ class Renderer {
           uint64_t h = hash64((uint64_t)key);
           auto fr = [&](int sh) { return ((h >> sh) & 0xFFFF) / 65535.0f; };
           Tuft t{(ix + fr(0)) * cell, (iy + fr(16)) * cell, 0, fr(32) * 6.2831853f, 0.28f + 0.30f * fr(48),
-                 (uint8_t)(h % grassModels.size()), false};
-          if (fr(24) < 0.75f) {
-            rays++;
-            sa::Hit hit = collision.raycast({t.x, t.y, c.z + 4.f}, {t.x, t.y, c.z - 8.f});
-            // Real grass surfaces always qualify. Flat "default" ground (most lawns are tagged this way in the
-            // collision data) qualifies too, at reduced density; roads and pavement have their own ids.
-            bool ok = hit.hit && ((hit.normal.z > 0.75f && grassSurf[hit.material]) ||
-                                  (hit.material == 0 && hit.normal.z > 0.92f && fr(40) < 0.8f && radarGreen(t.x, t.y)));
+                 (uint8_t)(h % 4), false};
+          rays++;
+          sa::Hit hit = collision.raycast({t.x, t.y, c.z + 4.f}, {t.x, t.y, c.z - 8.f});
+          if (hit.hit && hit.normal.z > 0.7f) {
+            const auto& defs = plantDefs[hit.material];
+            uint64_t h2 = hash64(h ^ 0x5bd1e995ULL);
+            auto fr2 = [&](int sh) { return ((h2 >> sh) & 0xFFFF) / 65535.0f; };
+            bool ok = false;
+            if (!defs.empty()) {
+              // plants.dat density is plants per square metre; one tuft cluster stands for ~4 plants.
+              if (fr(24) < std::min(0.95f, plantDensity[hit.material] * cell * cell * 4.f)) {
+                float pick = fr2(0) * plantDensity[hit.material];
+                const PlantDef* pd = &defs.back();
+                for (auto& d : defs)
+                  if ((pick -= d.density) <= 0) {
+                    pd = &d;
+                    break;
+                  }
+                t.variant = (uint8_t)(4 + pd->slot * 4 + pd->model);
+                t.group = (uint8_t)(pd->slot * 4 + pd->uv);
+                t.scale = 0.45f * (pd->sxy + pd->varXY * fr2(16));
+                t.scaleZ = 0.45f * (pd->sz + pd->varZ * fr2(32));
+                float in = std::min(1.f, pd->inten + pd->varI * fr2(48));
+                t.col[0] = (uint8_t)std::min(255.f, 255 * pd->r * in * 1.5f);
+                t.col[1] = (uint8_t)std::min(255.f, 255 * pd->g * in * 1.5f);
+                t.col[2] = (uint8_t)std::min(255.f, 255 * pd->b * in * 1.5f);
+                ok = true;
+              }
+            } else {
+              // Grass surfaces without a plants.dat cover, and flat "default" ground on lawns shown green
+              // on the radar (most lawns are tagged that way in the collision data), get the lawn grass.
+              ok = fr(24) < 0.75f && ((hit.normal.z > 0.75f && grassSurf[hit.material]) ||
+                                      (hit.material == 0 && hit.normal.z > 0.92f && fr(40) < 0.8f && radarGreen(t.x, t.y)));
+            }
             if (ok) {
               t.z = c.z + 4.f - hit.t * 12.f;
               t.valid = true;
@@ -568,6 +795,8 @@ class Renderer {
     grassVerts.clear();
     grassIdx.clear();
     grassIndexCount = 0;
+    static std::vector<uint32_t> groupIdx[9];
+    for (auto& g : groupIdx) g.clear();
     if (!walkMode || !grassOn || grassModels.empty()) return;
     const float R = 30.f;
     sa::V3 c = player.pos;
@@ -576,7 +805,8 @@ class Renderer {
       if (!t.valid) continue;
       float dx = t.x - c.x, dy = t.y - c.y, d = std::sqrt(dx * dx + dy * dy);
       if (d > R) continue;
-      float sc = t.scale * std::clamp((R - d) / 10.f, 0.f, 1.f);
+      float fade = std::clamp((R - d) / 10.f, 0.f, 1.f);
+      float sc = t.scale * fade, scz = (t.scaleZ > 0 ? t.scaleZ : t.scale * 0.85f) * fade;
       if (sc < 0.05f) continue;
       const sa::ModelData& m = grassModels[t.variant];
       if (grassVerts.size() + m.verts.size() > 90000) break;
@@ -587,16 +817,25 @@ class Renderer {
       float shade = 0.50f + 0.45f * ((hs & 0xFFFF) / 65535.f), warm = ((hs >> 16) & 0xFFFF) / 65535.f;
       uint8_t cr = (uint8_t)(255 * shade * (0.80f + 0.20f * warm)), cg = (uint8_t)(255 * shade),
               cb = (uint8_t)(255 * shade * 0.65f);
+      if (t.group < 8) {  // plants.dat colour, with a little per-plant brightness variation
+        float k = 0.75f + 0.25f * shade;
+        cr = (uint8_t)(t.col[0] * k), cg = (uint8_t)(t.col[1] * k), cb = (uint8_t)(t.col[2] * k);
+      }
       for (auto& v : m.verts) {
         sa::Vertex o = v;
         o.r = cr, o.g = cg, o.b = cb, o.a = 255;
         float x = v.px * sc, y = v.py * sc;
         o.px = t.x + cs * x - sn * y;
         o.py = t.y + sn * x + cs * y;
-        o.pz = t.z + v.pz * sc * 0.85f - 0.03f;
+        o.pz = t.z + v.pz * scz - 0.03f;
         grassVerts.push_back(o);
       }
-      for (uint32_t i : m.indices) grassIdx.push_back(base + i);
+      for (uint32_t i : m.indices) groupIdx[t.group].push_back(base + i);
+    }
+    for (int g = 0; g < 9; g++) {
+      grassGroupFirst[g] = (uint32_t)grassIdx.size();
+      grassGroupCount[g] = (uint32_t)groupIdx[g].size();
+      grassIdx.insert(grassIdx.end(), groupIdx[g].begin(), groupIdx[g].end());
     }
     grassIndexCount = (uint32_t)grassIdx.size();
     if (!grassIndexCount) return;
@@ -2856,16 +3095,21 @@ class Renderer {
       [enc setRenderPipelineState:opaquePso];
       [enc setDepthStencilState:depthWrite];
       [enc setVertexBuffer:grassVB[grassRing] offset:0 atIndex:0];
-      [enc setVertexBytes:&du length:sizeof du atIndex:2];
-      [enc setFragmentBytes:&du length:sizeof du atIndex:2];
-      [enc setFragmentTexture:grassTex atIndex:0];
-      [enc setFragmentSamplerState:samplers[grassSampler] atIndex:0];
-      [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                      indexCount:grassIndexCount
-                       indexType:MTLIndexTypeUInt32
-                     indexBuffer:grassIB[grassRing]
-               indexBufferOffset:0];
-      draws++;
+      for (int g = 0; g < 9; g++) {
+        if (!grassGroupCount[g]) continue;
+        if (g < 8) du.matColor[0] = du.matColor[1] = du.matColor[2] = 1.f;  // colour is in the vertices
+        else std::copy(tint, tint + 3, du.matColor);
+        [enc setVertexBytes:&du length:sizeof du atIndex:2];
+        [enc setFragmentBytes:&du length:sizeof du atIndex:2];
+        [enc setFragmentTexture:g < 8 ? plantTex[g] : grassTex atIndex:0];
+        [enc setFragmentSamplerState:samplers[g < 8 ? plantSampler[g] : grassSampler] atIndex:0];
+        [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                        indexCount:grassGroupCount[g]
+                         indexType:MTLIndexTypeUInt32
+                       indexBuffer:grassIB[grassRing]
+                 indexBufferOffset:grassGroupFirst[g] * 4];
+        draws++;
+      }
     }
     [enc setRenderPipelineState:waterPso];
     [enc setDepthStencilState:depthRead];
@@ -3025,7 +3269,16 @@ static void stepGame(Renderer& r, const sa::PlayerInput& in, float dt, const sa:
   r.stepProf[1] = ms(ta), ta = Clock::now();
   r.updatePeds(dt);
   r.stepProf[2] = ms(ta);
+  auto tg = Clock::now();
   r.updateGrass(220);
+  double gms = ms(tg);
+  tg = Clock::now();
+  r.updateProcObjs(r.populateNow ? 1 << 20 : 100);
+  double pms = ms(tg);
+  r.scatterMaxMs = std::max(r.scatterMaxMs, gms);
+  r.procMaxMs = std::max(r.procMaxMs, pms);
+  r.scatterSumMs += gms + pms;
+  if (gms + pms > 8) std::fprintf(stderr, "slow scatter: grass %.2f procobj %.2f ms (tufts %zu, cells %zu)\n", gms, pms, r.tufts.size(), r.procCells.size());
   if (r.player.pos.z < -60) {
     r.driving = false;
     placePlayer(r, 2495, -1687);
@@ -3223,6 +3476,7 @@ static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
     for (auto& kv : r.parked) cars += kv.second.placed;
     std::fprintf(stderr, "population: %zu peds, %d parked cars, %zu traffic cars, player %s, zone \"%s\"\n", r.peds.size(), cars,
                  r.traffic.size(), r.playerIsCJ ? "CJ" : "fam1", r.zoneText.c_str());
+    std::fprintf(stderr, "procobj: %d placed\n", Renderer::kProcSlots - (int)r.procFree.size());
     std::fprintf(stderr, "ped reactions: %d staggers, %d falls, %d dives, %d fleeing starts, closest ped gap %.2f m\n",
                  r.statStagger, r.statFalls, r.statDives, r.statFlee, r.statMinGap > 1e8f ? -1.f : r.statMinGap);
   }
@@ -3550,6 +3804,7 @@ static int runBench(Renderer& r, int frames, int w, int h, const std::string& sh
                 k + 1, spikes[k].frame, spikes[k].ms, spikes[k].pending, spikes[k].visible, spikes[k].tufts,
                 spikes[k].prof[0], spikes[k].prof[1], spikes[k].prof[2], spikes[k].prof[3], spikes[k].prof[4],
                 spikes[k].prof[5], spikes[k].prof[6], spikes[k].step[0], spikes[k].step[1], spikes[k].step[2]);
+  std::printf("grass+procobj update ms: avg %.3f, max grass %.2f procobj %.2f\n", r.scatterSumMs / std::max(1, frames), r.scatterMaxMs, r.procMaxMs);
   std::printf("end: player %.1f %.1f %.1f grounded=%d, %d models loaded\n", r.player.pos.x, r.player.pos.y,
               r.player.pos.z, r.player.grounded, r.loadedModels);
   if (!shot.empty()) {
