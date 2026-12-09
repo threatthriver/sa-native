@@ -31,6 +31,7 @@
 #include "atmosphere.hpp"
 #include "audio.hpp"
 #include "paths.hpp"
+#include "traffic.hpp"
 #include "player.hpp"
 #include "population.hpp"
 #include "vehicle.hpp"
@@ -211,6 +212,7 @@ struct TrafficCar {
   float speed = 0, targetSpeed = 12.f, laneOffset = 2.0f;
   float steer = 0;      // front-wheel angle the AI is using (radians, + = left), for drawing
   float wheelSpin = 0;  // rolling angle (radians), for drawing
+  sa::TrafficAgent ai;  // traffic AI: route, lane line, driver, junction state (src/traffic.*)
 };
 
 struct LoadDone {
@@ -2476,10 +2478,33 @@ class Renderer {
       col[k][3] = 1;
     }
   }
+  // ---- AI traffic (src/traffic.*): this side picks models, gathers obstacles, syncs the cars.
+  sa::TrafficSim trafficSim;
+  std::vector<sa::TrafficObstacle> trafficObst;
+  std::vector<sa::TrafficAgent*> trafficPtrs;
+  sa::TrafficView trafficView() const {
+    sa::TrafficView v;
+    float f[3];
+    cam.forward(f);
+    v.cx = cam.pos[0], v.cy = cam.pos[1], v.cz = cam.pos[2];
+    v.fx = f[0], v.fy = f[1], v.fz = f[2];
+    v.px = player.pos.x, v.py = player.pos.y;
+    return v;
+  }
+  // Footprint and wheelbase from the car's model once it is loaded.
+  void trafficSize(int defId, float& halfW, float& halfL) const {
+    auto it = models.find(defId);
+    if (it == models.end() || it->second.state != 1) return;
+    halfW = std::max(0.6f, 0.5f * (it->second.bmax[0] - it->second.bmin[0]));
+    halfL = std::max(1.2f, 0.5f * (it->second.bmax[1] - it->second.bmin[1]));
+  }
   void updateTraffic(float dt) {
+    auto tStart = Clock::now();
+    if (!trafficSim.ready()) trafficSim.init(&roadPaths, [this](float x, float y) { return pop.cityAt(x, y); });
+    sa::TrafficView view = trafficView();
     for (size_t i = 0; i < traffic.size();) {
-      float dx = traffic[i].car.pos[0] - player.pos.x, dy = traffic[i].car.pos[1] - player.pos.y;
-      if (!carsOn || dx * dx + dy * dy > 165.f * 165.f) {
+      if (!carsOn || trafficSim.shouldDespawn(traffic[i].ai, view)) {
+        trafficSim.forget(traffic[i].ai);
         traffic[i] = std::move(traffic.back());
         traffic.pop_back();
       } else {
@@ -2487,136 +2512,93 @@ class Renderer {
       }
     }
     if (!carsOn || roadPaths.totalVehNodes() == 0) return;
-    float day = std::clamp(atmos.day, 0.f, 1.f);
-    size_t maxTraffic = (size_t)(5 + 6 * day);
+    // What traffic must not drive into: parked cars, the player's car, the player and peds.
+    trafficObst.clear();
+    auto addCar = [&](int defId, float x, float y, float z, float ang, float vx, float vy, uint8_t kind) {
+      sa::TrafficObstacle o{x, y, z, 1.0f, 2.4f, ang, vx, vy, kind};
+      auto it = models.find(defId);
+      if (it != models.end() && it->second.state == 1) o.z += it->second.minZ;  // origin -> wheels
+      trafficSize(defId, o.halfW, o.halfL);
+      trafficObst.push_back(o);
+    };
+    for (auto& kv : parked) addCar(kv.second.id, kv.second.pos[0], kv.second.pos[1], kv.second.pos[2], kv.second.angle, 0, 0, 0);
+    if (driving || coasting) {
+      sa::TrafficObstacle o{activeCar.pos.x, activeCar.pos.y, activeCar.pos.z + activeCar.minZ, activeCar.halfW, activeCar.halfL, activeCar.angle,
+                            activeCar.vel.x, activeCar.vel.y, 1};
+      trafficObst.push_back(o);
+    }
+    if (!driving) trafficObst.push_back({player.pos.x, player.pos.y, player.pos.z, 0.4f, 0.4f, 0, player.vel.x, player.vel.y, 2});
+    for (auto& pp : peds)
+      trafficObst.push_back({pp->body.pos.x, pp->body.pos.y, pp->body.pos.z, 0.4f, 0.4f, 0, pp->body.vel.x, pp->body.vel.y, 2});
+    // Pick up shoves from collisions (position, heading, lost speed) and model sizes.
+    auto syncPtrs = [&]() {
+      trafficPtrs.clear();
+      for (auto& tc : traffic) trafficPtrs.push_back(&tc.ai);
+    };
+    for (auto& tc : traffic) {
+      sa::TrafficAgent& a = tc.ai;
+      a.x = tc.car.pos[0], a.y = tc.car.pos[1], a.angle = tc.car.angle;
+      a.speed = std::min(a.speed, std::max(0.f, tc.speed));
+      trafficSize(tc.car.id, a.halfW, a.halfL);
+      a.wheelbase = std::clamp(1.16f * a.halfL, 2.2f, 4.6f);
+    }
+    syncPtrs();
+    int target = trafficSim.targetCount(clockHours, player.pos.x, player.pos.y);
     trafficSpawnTimer -= dt;
-    int tries = populateNow ? 120 : 8;
-    std::uniform_real_distribution<float> U(0.f, 1.f);
-    while (traffic.size() < maxTraffic && (populateNow || trafficSpawnTimer <= 0) && tries-- > 0) {
-      float ang = U(rng) * 6.2831853f, dist = (populateNow ? 22.f : 55.f) + U(rng) * 70.f;
-      float sx = player.pos.x + std::cos(ang) * dist, sy = player.pos.y + std::sin(ang) * dist;
-      int arIdx = sa::RoadPaths::areaAt(sx, sy);
-      const sa::PathArea& ar = roadPaths.area(arIdx);
-      if (ar.vehNodes.empty()) continue;
-      uint16_t bestNode = 0;
-      float bestD2 = 1e30f;
-      for (int k = 0; k < 24; k++) {
-        uint16_t ni = (uint16_t)(rng() % ar.vehNodes.size());
-        const sa::PathNode& nd = ar.vehNodes[ni];
-        if (nd.linkCount == 0) continue;
-        float dx = nd.x - sx, dy = nd.y - sy, d2 = dx * dx + dy * dy;
-        if (d2 < bestD2) bestD2 = d2, bestNode = ni;
-      }
-      if (bestD2 > 45.f * 45.f) continue;
-      const sa::PathNode& n0 = ar.vehNodes[bestNode];
-      if (n0.linkCount == 0 || n0.linkId >= ar.links.size()) continue;
-      uint8_t li = (uint8_t)(rng() % n0.linkCount);
-      if ((size_t)n0.linkId + li >= ar.links.size()) continue;
-      sa::PathLink lk = ar.links[n0.linkId + li];
-      if (!roadPaths.validVehNode(lk.area, lk.node)) continue;
-      const sa::PathNode& n1 = roadPaths.getVehNode(lk.area, lk.node);
-      float sdx = n1.x - n0.x, sdy = n1.y - n0.y, sl = std::hypot(sdx, sdy);
-      if (sl < 2.0f) continue;
-      float lane = 1.9f;
-      float px = n0.x + (sdy / sl) * lane, py = n0.y - (sdx / sl) * lane;
-      bool tooClose = false;
-      for (auto& tc : traffic) {
-        float cdx = tc.car.pos[0] - px, cdy = tc.car.pos[1] - py;
-        if (cdx * cdx + cdy * cdy < 12.f * 12.f) { tooClose = true; break; }
-      }
-      if (tooClose) continue;
-      auto names = pop.groupNames(pop.carGroups, "CASUAL_POOR", std::max(1, pop.cityAt(px, py)));
+    int tries = populateNow ? 80 : 3;
+    while ((int)traffic.size() < target && (populateNow || trafficSpawnTimer <= 0) && tries-- > 0) {
+      sa::TrafficAgent a;
+      if (!trafficSim.trySpawn(view, populateNow, trafficPtrs, trafficObst, timeSeconds, a)) continue;
+      auto names = pop.groupNames(pop.carGroups, "CASUAL_POOR", std::max(1, pop.cityAt(a.x, a.y)));
       if (names.empty()) break;
       auto f = pop.vehicleByName.find(names[rng() % names.size()]);
       if (f == pop.vehicleByName.end()) continue;
       auto v = pop.vehicles.find(f->second);
       if (v == pop.vehicles.end() || v->second.type != "car") continue;
-
       TrafficCar tc;
       tc.car.id = f->second;
-      tc.car.pos[0] = px, tc.car.pos[1] = py, tc.car.pos[2] = n0.z;
-      tc.car.angle = std::atan2(-sdx, sdy);
+      tc.car.pos[0] = a.x, tc.car.pos[1] = a.y, tc.car.pos[2] = a.groundZ;
+      tc.car.angle = a.angle;
       pickCarColours(tc.car.id, rng(), tc.car.col);
-      tc.curArea = (uint16_t)arIdx, tc.curNode = bestNode;
-      tc.nextArea = lk.area, tc.nextNode = lk.node;
-      tc.laneOffset = lane;
-      tc.targetSpeed = 10.f + U(rng) * 5.f;
-      tc.speed = tc.targetSpeed * 0.7f;
       tc.uid = nextTrafficUid++;
-      traffic.push_back(tc);
-      trafficSpawnTimer = 0.45f;
+      a.uid = tc.uid;
+      trafficSize(tc.car.id, a.halfW, a.halfL);
+      a.wheelbase = std::clamp(1.16f * a.halfL, 2.2f, 4.6f);
+      tc.speed = a.speed;
+      tc.ai = std::move(a);
+      traffic.push_back(std::move(tc));
+      trafficSim.stats.spawns++;
+      syncPtrs();
+      trafficSpawnTimer = 0.3f;
     }
-
-    for (size_t i = 0; i < traffic.size(); i++) {
-      TrafficCar& tc = traffic[i];
-      if (!roadPaths.validVehNode(tc.nextArea, tc.nextNode)) continue;
-      const sa::PathNode& dst = roadPaths.getVehNode(tc.nextArea, tc.nextNode);
-      const sa::PathNode& src = roadPaths.validVehNode(tc.curArea, tc.curNode) ? roadPaths.getVehNode(tc.curArea, tc.curNode) : dst;
-      float sdx = dst.x - src.x, sdy = dst.y - src.y, sl = std::hypot(sdx, sdy);
-      float tx = dst.x + (sl > 1.f ? (sdy / sl) * tc.laneOffset : 0.f);
-      float ty = dst.y - (sl > 1.f ? (sdx / sl) * tc.laneOffset : 0.f);
-
-      float dx = tx - tc.car.pos[0], dy = ty - tc.car.pos[1], dist = std::hypot(dx, dy);
-      if (dist < 4.5f) {
-        const sa::PathArea& ar = roadPaths.area(tc.nextArea);
-        if (dst.linkCount > 0 && dst.linkId < ar.links.size()) {
-          std::vector<sa::PathLink> choices;
-          for (uint8_t k = 0; k < dst.linkCount && (size_t)dst.linkId + k < ar.links.size(); k++) {
-            sa::PathLink cand = ar.links[dst.linkId + k];
-            if (!roadPaths.validVehNode(cand.area, cand.node)) continue;
-            if (cand.area == tc.curArea && cand.node == tc.curNode && dst.linkCount > 1) continue;
-            choices.push_back(cand);
-          }
-          if (!choices.empty()) {
-            sa::PathLink pick = choices[rng() % choices.size()];
-            tc.curArea = tc.nextArea, tc.curNode = tc.nextNode;
-            tc.nextArea = pick.area, tc.nextNode = pick.node;
-          }
-        }
+    auto tStep = Clock::now();
+    trafficSim.step(trafficPtrs, trafficObst, timeSeconds, dt, [this](float x, float y, float zt, float zb, float& gz) {
+      sa::Hit h;
+      return groundAt(x, y, zt, zb, h, gz);
+    });
+    trafficSim.lastMs = std::chrono::duration<float, std::milli>(Clock::now() - tStep).count();
+    for (auto& tc : traffic) {
+      const sa::TrafficAgent& a = tc.ai;
+      tc.car.pos[0] = a.x, tc.car.pos[1] = a.y, tc.car.angle = a.angle;
+      tc.speed = a.speed, tc.steer = a.steer;
+      if (a.route.size() >= 2) {
+        tc.curArea = a.route[0].area, tc.curNode = a.route[0].node;
+        tc.nextArea = a.route[1].area, tc.nextNode = a.route[1].node;
+        tc.laneOffset = a.route[0].laneOff, tc.targetSpeed = a.route[0].cruise * a.speedFactor;
       }
-
-      float wantAngle = std::atan2(-dx, dy);
-      float diff = std::remainder(wantAngle - tc.car.angle, 6.2831853f);
-      tc.car.angle = std::remainder(tc.car.angle + std::clamp(diff, -2.6f * dt, 2.6f * dt), 6.2831853f);
-
-      float fx = -std::sin(tc.car.angle), fy = std::cos(tc.car.angle);
-      bool blocked = false;
-      auto checkAhead = [&](float ox, float oy, float minDist) {
-        float ax = ox - tc.car.pos[0], ay = oy - tc.car.pos[1];
-        float fwd = ax * fx + ay * fy;
-        if (fwd > 0 && fwd < minDist) {
-          float lat = std::fabs(ax * fy - ay * fx);
-          if (lat < 2.3f) blocked = true;
-        }
-      };
-      if (!driving) checkAhead(player.pos.x, player.pos.y, 8.f);
-      else checkAhead(activeCar.pos.x, activeCar.pos.y, 11.f);
-      for (size_t j = 0; j < traffic.size() && !blocked; j++) {
-        if (i != j) checkAhead(traffic[j].car.pos[0], traffic[j].car.pos[1], 11.f);
-      }
-      for (auto& kv : parked) {
-        if (blocked) break;
-        checkAhead(kv.second.pos[0], kv.second.pos[1], 9.f);
-      }
-      for (auto& pp : peds) {  // people on the road (fleeing, or crossing after a scare)
-        if (blocked) break;
-        checkAhead(pp->body.pos.x, pp->body.pos.y, 8.f);
-      }
-      float wantSpeed = blocked ? 0.f : tc.targetSpeed * (std::fabs(diff) > 0.5f ? 0.55f : 1.0f);
-      float accel = wantSpeed > tc.speed ? 6.0f : 14.0f;
-      tc.speed += std::clamp(wantSpeed - tc.speed, -accel * dt, accel * dt);
-
-      tc.car.pos[0] += fx * tc.speed * dt;
-      tc.car.pos[1] += fy * tc.speed * dt;
       auto it = models.find(tc.car.id);
       if (it != models.end() && it->second.state == 1) {
-        sa::Hit h;
-        float gz;
-        if (groundAt(tc.car.pos[0], tc.car.pos[1], tc.car.pos[2] + 3.f, tc.car.pos[2] - 6.f, h, gz))
-          tc.car.pos[2] = gz - it->second.minZ;
+        tc.car.pos[2] = a.groundZ - it->second.minZ;
         tc.car.placed = true;
+      } else {
+        tc.car.pos[2] = a.groundZ;
       }
     }
+    float ms = std::chrono::duration<float, std::milli>(Clock::now() - tStart).count();
+    if (trafficSim.logOn && ms > 1.f)
+      std::fprintf(stderr, "traffic slow frame: %.2f ms (step %.2f), cars %zu, populate %d\n", ms, trafficSim.lastMs, traffic.size(), (int)populateNow);
+    trafficSim.stats.msSum += ms, trafficSim.stats.costFrames++, trafficSim.stats.slowFrames += ms > 0.5f;
+    trafficSim.stats.msMax = std::max(trafficSim.stats.msMax, ms);
   }
   // Keeps a character's feet point outside parked and traffic cars' boxes.
   void pushOutOfCars(sa::V3& p, float radius) {
@@ -4176,6 +4158,9 @@ static void writeWav(const std::string& path, const std::vector<float>& st, int 
   }
   std::fclose(f);
 }  // test hook: steps at which F is pressed
+static bool gTrafficLog = false;  // test hook: traffic statistics over the snapshot steps
+static bool gViewCamSet = false;  // test hook: render from this camera after the steps
+static float gViewCam[5] = {0, 0, 0, 0, 0};
 static int gSaveTest = -1;  // test hook: save to this slot after the steps, move away, load it back  // test hooks: peds lined up ahead; start in a car at full throttle
 static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
   MTLTextureDescriptor* cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -4280,6 +4265,12 @@ static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
                  a.feet, a.pedFeet, a.engines, a.horn, a.crash, a.pain, a.doors, a.skid, a.tunes, r.radio.station(),
                  r.radio.hasOwnMusic(r.radio.station()) ? "own music" : "BEATS fallback", r.mixer.musicSeconds(),
                  r.mixer.activeVoices());
+  }
+  if (gTrafficLog) r.trafficSim.report();
+  if (r.trafficSim.trace) std::fclose(r.trafficSim.trace), r.trafficSim.trace = nullptr;
+  if (gViewCamSet) {
+    for (int k = 0; k < 3; k++) r.cam.pos[k] = gViewCam[k];
+    r.cam.yaw = gViewCam[3], r.cam.pitch = gViewCam[4];
   }
   if (!gSnapKeyF.empty())
     std::fprintf(stderr, "vehicle: %s, car %.1f %.1f speed %.1f, parked %zu, player %.1f %.1f\n",
@@ -4672,6 +4663,11 @@ static int runBench(Renderer& r, int frames, int w, int h, const std::string& sh
                 spikes[k].prof[0], spikes[k].prof[1], spikes[k].prof[2], spikes[k].prof[3], spikes[k].prof[4],
                 spikes[k].prof[5], spikes[k].prof[6], spikes[k].step[0], spikes[k].step[1], spikes[k].step[2]);
   std::printf("grass+procobj update ms: avg %.3f, max grass %.2f procobj %.2f\n", r.scatterSumMs / std::max(1, frames), r.scatterMaxMs, r.procMaxMs);
+  {
+    const auto& ts = r.trafficSim.stats;
+    std::printf("traffic update ms: avg %.3f, max %.3f (%zu cars at the end)\n", ts.costFrames ? ts.msSum / ts.costFrames : 0.0,
+                ts.msMax, r.traffic.size());
+  }
   if (r.audioReady)
     std::printf("audio update+mix ms: avg %.3f, max %.2f (%d CJ steps, %d ped steps)\n", r.audioSumMs / std::max(1, frames), r.audioMaxMs,
                 r.astats.feet, r.astats.pedFeet);
@@ -4720,6 +4716,12 @@ int main(int argc, const char** argv) {
       else if (a == "--crowd") gSnapCrowd = true;
       else if (a == "--savetest" && i + 1 < argc) gSaveTest = std::atoi(argv[++i]) - 1;
       else if (a == "--drivetest") gSnapDrive = true;
+      else if (a == "--trafficlog") gTrafficLog = true, r->trafficSim.logOn = true;
+      else if (a == "--traffictrace" && i + 1 < argc) r->trafficSim.trace = std::fopen(argv[++i], "w");
+      else if (a == "--viewcam" && i + 5 < argc) {
+        for (int k = 0; k < 5; k++) gViewCam[k] = (float)std::atof(argv[++i]);
+        gViewCamSet = true;
+      }
       else if (a == "--keyf" && i + 1 < argc) gSnapKeyF.push_back(std::atoi(argv[++i]));
       else if (a == "--audio" && i + 1 < argc) gAudioOut = argv[++i];
       else if (a == "--horn") gSnapHorn = true;
