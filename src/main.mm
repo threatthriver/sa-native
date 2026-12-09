@@ -4191,6 +4191,16 @@ static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
   std::vector<float> wav, blk(sa::Mixer::kRate / 60 * 2);
   bool audio = !gAudioOut.empty() && r.audioReady;
   if (audio) r.gameStarted = r.gameStarted || !r.inMenu, r.mixer.offlineWait = true;
+  if (audio && r.inMenu) {  // menu sound check: 2 s of the page with Down, Down, Up, Enter, Esc pressed
+    const unsigned short keys[] = {125, 125, 126, 36, 53};
+    for (int i = 0; i < 120; i++) {
+      if (i % 20 == 10 && i / 20 < 5) r.menuKey(keys[i / 20]);
+      r.tickMenu(1 / 60.f);
+      r.updateAudio(1 / 60.f);
+      r.mixer.render(blk.data(), (int)blk.size() / 2);
+      wav.insert(wav.end(), blk.begin(), blk.end());
+    }
+  }
   if (r.walkMode) {
     sa::PlayerInput idle;
     idle.camYaw = r.cam.yaw;
