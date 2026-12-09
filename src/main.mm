@@ -2725,27 +2725,47 @@ class Renderer {
       GpuSub& g = gm.subs[s];
       if (!g.light) continue;
       g.texOn = on && md.subs[s].texture == "vehiclelights128" ? on->tex : g.tex;
-      // Lamp centre and size from the light material's vertices.
-      float mn[3] = {1e30f, 1e30f, 1e30f}, mx[3] = {-1e30f, -1e30f, -1e30f};
+      // Lamp centres and sizes: the light material's triangles grouped by distance (one material key can
+      // cover lamps on both sides of the car).
+      struct Box {
+        float mn[3], mx[3];
+      };
+      std::vector<Box> boxes;
       const sa::SubMesh& sm = md.subs[s];
-      for (uint32_t i = sm.firstIndex; i < sm.firstIndex + sm.indexCount && i < md.indices.size(); i++) {
-        const sa::Vertex& v = md.verts[md.indices[i]];
-        float p[3] = {v.px, v.py, v.pz};
-        for (int k = 0; k < 3; k++) mn[k] = std::min(mn[k], p[k]), mx[k] = std::max(mx[k], p[k]);
-      }
-      if (mn[0] > mx[0]) continue;
-      GpuModel::Lamp lp;
-      for (int k = 0; k < 3; k++) lp.pos[k] = 0.5f * (mn[k] + mx[k]);
-      lp.size = std::clamp(std::max(mx[0] - mn[0], mx[2] - mn[2]), 0.12f, 0.45f);
-      lp.type = g.light;
-      bool merged = false;
-      for (auto& o : gm.lamps)
-        if (o.type == lp.type && std::fabs(o.pos[0] - lp.pos[0]) < 0.25f && std::fabs(o.pos[1] - lp.pos[1]) < 0.4f &&
-            std::fabs(o.pos[2] - lp.pos[2]) < 0.25f) {
-          merged = true;
-          break;
+      for (uint32_t i = sm.firstIndex; i + 2 < sm.firstIndex + sm.indexCount && i + 2 < md.indices.size(); i += 3) {
+        Box t = {{1e30f, 1e30f, 1e30f}, {-1e30f, -1e30f, -1e30f}};
+        for (int c = 0; c < 3; c++) {
+          const sa::Vertex& v = md.verts[md.indices[i + c]];
+          float p[3] = {v.px, v.py, v.pz};
+          for (int k = 0; k < 3; k++) t.mn[k] = std::min(t.mn[k], p[k]), t.mx[k] = std::max(t.mx[k], p[k]);
         }
-      if (!merged) gm.lamps.push_back(lp);
+        Box* into = nullptr;
+        for (Box& b : boxes) {
+          bool near = true;
+          for (int k = 0; k < 3; k++) near = near && t.mn[k] < b.mx[k] + 0.2f && t.mx[k] > b.mn[k] - 0.2f;
+          if (near) {
+            into = &b;
+            break;
+          }
+        }
+        if (!into) boxes.push_back(t);
+        else
+          for (int k = 0; k < 3; k++) into->mn[k] = std::min(into->mn[k], t.mn[k]), into->mx[k] = std::max(into->mx[k], t.mx[k]);
+      }
+      for (const Box& b : boxes) {
+        GpuModel::Lamp lp;
+        for (int k = 0; k < 3; k++) lp.pos[k] = 0.5f * (b.mn[k] + b.mx[k]);
+        lp.size = std::clamp(std::max(b.mx[0] - b.mn[0], b.mx[2] - b.mn[2]), 0.12f, 0.45f);
+        lp.type = g.light;
+        bool merged = false;
+        for (auto& o : gm.lamps)
+          if (o.type == lp.type && std::fabs(o.pos[0] - lp.pos[0]) < 0.25f && std::fabs(o.pos[1] - lp.pos[1]) < 0.4f &&
+              std::fabs(o.pos[2] - lp.pos[2]) < 0.25f) {
+            merged = true;
+            break;
+          }
+        if (!merged && gm.lamps.size() < 16) gm.lamps.push_back(lp);
+      }
     }
   }
   // Soft round sprite for lamp glow (white, alpha falls off from the centre), made on first use.
@@ -4430,6 +4450,7 @@ static bool gSnapHorn = false;  // hold the horn from step 150 (with --drivetest
 static std::string gSnapDriveModel;
 static float gSnapThrottle = 1, gSnapSteer = 0, gSnapCamOrbit = 0, gSnapPitch = -100;
 static int gSnapBrakeAt = -1;
+static bool gSnapCamTraffic = false;  // --camtraffic: frame the traffic car steering hardest
 static void writeWav(const std::string& path, const std::vector<float>& st, int rate) {
   FILE* f = std::fopen(path.c_str(), "wb");
   if (!f) return;
@@ -4575,18 +4596,35 @@ static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
                  r.radio.hasOwnMusic(r.radio.station()) ? "own music" : "BEATS fallback", r.mixer.musicSeconds(),
                  r.mixer.activeVoices());
   }
+  if (r.walkMode && gSnapCamTraffic && !r.traffic.empty()) {
+    // --camtraffic: look at the traffic car steering hardest (front-left quarter, 7 m away).
+    const TrafficCar* best = nullptr;
+    for (auto& tc : r.traffic)
+      if (!best || std::fabs(r.trafficPose(tc).steer) > std::fabs(r.trafficPose(*best).steer)) best = &tc;
+    float a = best->car.angle, c = std::cos(a), s = std::sin(a), lx = -4.5f, ly = 5.f;
+    float px = best->car.pos[0] + c * lx - s * ly, py = best->car.pos[1] + s * lx + c * ly;
+    float dx = best->car.pos[0] - px, dy = best->car.pos[1] - py;
+    r.cam.pos[0] = px, r.cam.pos[1] = py, r.cam.pos[2] = best->car.pos[2] + 2.0f;
+    r.cam.yaw = std::atan2(dy, dx);
+    r.cam.pitch = -std::atan2(2.0f, std::sqrt(dx * dx + dy * dy));
+    std::fprintf(stderr, "camtraffic: car %u model %d speed %.1f steer %.2f lights %d\n", best->uid, best->car.id, best->speed,
+                 r.trafficPose(*best).steer, r.trafficPose(*best).lights);
+  }
   if (r.walkMode) {
     int braking = 0, steering = 0, lit = 0;
+    float maxSteer = 0;
     for (auto& tc : r.traffic) {
       const Renderer::CarPose& p = r.trafficPose(tc);
       braking += (p.lights & 2) != 0, steering += std::fabs(p.steer) > 0.05f, lit += (p.lights & 1) != 0;
+      maxSteer = std::max(maxSteer, std::fabs(p.steer));
     }
     const Renderer::CarPose& ap = r.activePose;
     std::fprintf(stderr,
-                 "car visuals: traffic %zu (%d braking, %d steering, %d lamps on); player car %s speed %.1f steer %.2f spin %.2f/%.2f "
-                 "lift %.2f lights %d (%s spin)\n",
-                 r.traffic.size(), braking, steering, lit, r.driving ? "driven" : (r.coasting ? "coasting" : "none"), r.activeCar.speed,
-                 ap.steer, ap.spin[0], ap.spin[2], ap.lift[0], ap.lights, r.activePhysSpinLive ? "physics" : "display");
+                 "car visuals: traffic %zu (%d braking, %d steering up to %.2f rad%s, %d lamps on); player car %s speed %.1f steer %.2f "
+                 "spin %.2f/%.2f lift %.2f lights %d (%s spin)\n",
+                 r.traffic.size(), braking, steering, maxSteer, r.trafficSteerLive ? " from AI" : " from yaw rate", lit,
+                 r.driving ? "driven" : (r.coasting ? "coasting" : "none"), r.activeCar.speed, ap.steer, ap.spin[0], ap.spin[2], ap.lift[0],
+                 ap.lights, r.activePhysSpinLive ? "physics" : "display");
   }
   if (!gSnapKeyF.empty())
     std::fprintf(stderr, "vehicle: %s, car %.1f %.1f speed %.1f, parked %zu, player %.1f %.1f\n",
@@ -5036,6 +5074,7 @@ int main(int argc, const char** argv) {
       else if (a == "--brakeat" && i + 1 < argc) gSnapBrakeAt = std::atoi(argv[++i]);
       else if (a == "--camorbit" && i + 1 < argc) gSnapCamOrbit = (float)std::atof(argv[++i]);
       else if (a == "--pitch" && i + 1 < argc) gSnapPitch = (float)std::atof(argv[++i]);
+      else if (a == "--camtraffic") gSnapCamTraffic = true;
       else if (a == "--walkslow") gSnapWalk = true;
       else if (a == "--player" && i + 2 < argc) playerX = (float)std::atof(argv[++i]), playerY = (float)std::atof(argv[++i]), playerSet = true;
       else if (a == "--yaw" && i + 1 < argc) yawArg = (float)std::atof(argv[++i]), yawSet = true;

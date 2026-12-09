@@ -30,8 +30,10 @@ workstream runs on its own branch and is merged after its tests pass.
 - [ ] Move debug toggles off the original controls (G, V, P, T, 1-5, [ ], , . 0)
 - [ ] Startup: logo / title flow like the original (videos need an own MPEG-1 decoder: later)
 ### W5 Vehicle visuals (src/formats.cpp vehicle DFF, car drawing in src/main.mm)
-- [ ] Wheels as separate parts: spin with speed, front wheels steer, follow the suspension
-- [ ] Head lights, tail lights, brake lights, reversing lights (light materials, night glow)
+- [x] Wheels as separate parts: spin with speed, front wheels steer, follow the suspension (wheelOffset; needs W1 to fill it),
+  middle axles on trucks/buses spin, wheel shadows use the same transforms; traffic steer from the yaw rate until W2 sets it
+- [~] Head lights, tail lights, brake lights (lit texture, emissive, night glow sprites); not yet: reversing lights,
+  headlight beams lighting the road, indicators, lamps breaking with damage
 
 ## Batch 2
 - [ ] Car enter/exit animations (ped.ifp CAR_* clips, doors opening), drivers in traffic cars, carjacking
