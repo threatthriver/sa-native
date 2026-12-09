@@ -1,5 +1,6 @@
 #include "pednav.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 namespace sa {
@@ -47,6 +48,7 @@ void PedNav::Grid::query(float x0, float y0, float x1, float y1, F&& f) const {
     }
 }
 void PedNav::build(const RoadPaths& rp) {
+  auto t0 = std::chrono::steady_clock::now();
   rp_ = &rp;
   segs_.clear();
   roads_.clear();
@@ -178,8 +180,9 @@ void PedNav::build(const RoadPaths& rp) {
   }
   std::fprintf(stderr,
                "pednav: %zu ped segments (%zu cross a road: %zu at ped lights, %zu found from the geometry), %zu car path "
-               "lines, %zu dead-end stub nodes\n",
-               segs_.size(), crossings, lit, unflagged, roads_.size(), stubs);
+               "lines, %zu dead-end stub nodes (%.1f ms)\n",
+               segs_.size(), crossings, lit, unflagged, roads_.size(), stubs,
+               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 int PedNav::neighbours(PedNodeRef r, PedNeighbour* out, int max) const {
   if (!rp_ || !rp_->validPedNode(r.area, r.node)) return 0;

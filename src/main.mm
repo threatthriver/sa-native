@@ -2397,6 +2397,7 @@ class Renderer {
   // ---- ped path network (W3): navigation state and --pedlog test statistics ----
   sa::PedNav pedNav;
   bool pedNavBuilt = false;
+  bool pedNavOff = false;  // test hook --pedsold: the old pavement roaming, for before/after numbers
   uint32_t nextPedUid = 1;
   struct PedLog {
     bool on = false;
@@ -2406,6 +2407,7 @@ class Renderer {
     int samples = 0, far3 = 0, reversals = 0, crossings = 0, lightWaits = 0, kerbWaits = 0, chats = 0, pauses = 0;
     int spawnNode = 0, spawnPave = 0, joins = 0;
     std::vector<float> stepMs;  // per frame: reactions + stepPed for all peds + separation
+    std::vector<float> spawnMs;  // per frame: despawning and spawning
     size_t pedCount = 0;
   } pedLog;
   // Every 0.1 s: each wandering ped's distance from the ped path network, whether it stands in a
@@ -2465,6 +2467,12 @@ class Renderer {
       std::fprintf(stderr, "pedlog timing: ped step (reactions, %.1f peds avg, animation and skinning included) avg %.3f ms, "
                    "p50 %.3f, p99 %.3f, max %.3f over %zu frames\n",
                    (double)L.pedCount / v.size(), sum / v.size(), v[v.size() / 2], v[v.size() * 99 / 100], v.back(), v.size());
+      std::vector<float> w = L.spawnMs;
+      std::sort(w.begin(), w.end());
+      double ws = 0;
+      for (float x : w) ws += x;
+      std::fprintf(stderr, "pedlog timing: spawning avg %.3f ms, p99 %.3f, max %.3f (the first frame populates the area)\n",
+                   ws / w.size(), w[w.size() * 99 / 100], w.back());
     }
     static const char* navNames[] = {"free", "walk", "kerb", "cross", "pause", "chat"};
     for (auto& pp : peds) {
@@ -2610,6 +2618,7 @@ class Renderer {
   }
   // After running away: look around for a moment, then walk back to the nearest ped path.
   void afterFlee(Ped& pd) {
+    if (pedNavOff) return;
     pd.nav = Ped::NavPause;
     pd.rejoin = true;
     pd.navLeft = 2.2f;
@@ -2721,7 +2730,7 @@ class Renderer {
     std::uniform_real_distribution<float> U(0.f, 1.f);
     const sa::V3 pos = pd.body.pos;
     pd.navT += dt, pd.idleT += dt, pd.scanT -= dt, pd.chatCool -= dt;
-    if (!pedNav.ready()) return false;
+    if (!pedNav.ready() || pedNavOff) return false;
     if (pd.nav == Ped::NavFree) {
       if (pd.scanT > 0) return false;
       pd.scanT = 2.f;
@@ -2981,7 +2990,7 @@ class Renderer {
   bool spawnSpotOnNet(bool initial, float rMin, float rMax, float& x, float& y, float& gz, int& si, float& st, bool& netNear) {
     std::uniform_real_distribution<float> U(0.f, 1.f);
     netNear = false;
-    if (!pedNav.ready()) return false;
+    if (!pedNav.ready() || pedNavOff) return false;
     pedNav.segmentsNear(player.pos.x, player.pos.y, rMax, spawnSegs);
     spawnCum.clear();
     size_t w = 0;
@@ -3032,6 +3041,7 @@ class Renderer {
     return false;
   }
   void updatePeds(float dt) {
+    auto tSpawn = std::chrono::steady_clock::now();
     // Despawn far peds.
     for (size_t i = 0; i < peds.size();) {
       float dx = peds[i]->body.pos.x - player.pos.x, dy = peds[i]->body.pos.y - player.pos.y;
@@ -3144,6 +3154,7 @@ class Renderer {
     if (pedLog.on) {
       double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tStep).count();
       pedLog.stepMs.push_back((float)ms);
+      pedLog.spawnMs.push_back((float)std::chrono::duration<double, std::milli>(tStep - tSpawn).count());
       pedLog.pedCount += peds.size();
       pedLogSample(dt);
     }
@@ -5490,6 +5501,7 @@ int main(int argc, const char** argv) {
       else if (a == "--sprint") gSnapSprint = true;
       else if (a == "--crowd") gSnapCrowd = true;
       else if (a == "--pedlog") r->pedLog.on = true;
+      else if (a == "--pedsold") r->pedNavOff = true;
       else if (a == "--pedcam" && i + 1 < argc) gPedCam = argv[++i];
       else if (a == "--savetest" && i + 1 < argc) gSaveTest = std::atoi(argv[++i]) - 1;
       else if (a == "--drivetest") gSnapDrive = true;
