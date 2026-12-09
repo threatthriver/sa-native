@@ -30,11 +30,19 @@ workstream runs on its own branch and is merged after its tests pass.
 - [ ] Lane changes between junctions; U-turns at dead ends (now they stop there and vanish out of view)
 - [ ] Car models by zone and time from popcycle.dat (now cargrp CASUAL_POOR by city)
 - [ ] Occlusion-aware spawning (now: anything inside a widened view cone counts as seen)
-### W3 Pedestrian AI (stepPed / updatePeds in src/main.mm)
-- [ ] Spawn on ped path nodes; walk along the ped network instead of random turns
-- [ ] Wait at road crossings / ped lights, then cross
-- [ ] Idle behaviour: stop, look around, chat in pairs, phone, smoke (ped.ifp clips)
-- [ ] Smoother avoidance of other peds and objects, no zig-zag
+### W3 Pedestrian AI (stepPed / updatePeds in src/main.mm, src/pednav.*)
+- [x] Spawn on ped path segments (out of the camera's view when closer than 50 m), pavement fallback where there are none
+- [x] Walk along the ped network: next node at each node (no U-turn unless a dead end, dead-end stubs avoided),
+  own lane across the path width, mitred corners, turn-rate limited steering, slower in sharp turns
+- [x] Wait at the kerb at road crossings (ped lights: the all-red window; else a gap in traffic), cross briskly,
+  never stop halfway; crossing flags read at the right offset in paths.cpp, plus crossings found from the geometry
+- [~] Idle behaviour: pauses (scratch, look around), chats in pairs (also spawned chatting), look around after
+  fleeing; no phone/smoke yet (needs held objects)
+- [x] Smoother avoidance of other peds and the player (pass on the right), parked cars and walls (scans),
+  step-up onto kerbs, rejoin the network after fleeing
+- [ ] CollisionWorld::raycast skips collision spheres, so the obstacle scans miss sphere-shaped props;
+  peds only sidestep those after getting stuck on them
+- [ ] Peds follow the shared light cycle only; real per-junction ped signals and jaywalking are not done
 ### W4 Frontend (src/main.mm)
 - [ ] One cursor only (hide the macOS cursor while the game's own pointer is drawn)
 - [ ] Loading screens: the game's loadsc0-14 pictures with a progress bar at startup, new game and load

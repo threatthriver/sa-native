@@ -55,7 +55,8 @@ const NaviNode* RoadPaths::naviForLink(uint16_t area, uint32_t linkIndex) const 
 }
 
 // Layout: 20-byte header {nodes, vehicle nodes, ped nodes, navi nodes, links}, nodes (28 bytes),
-// navi nodes (14), links (4), 768 filler bytes, navi links (2), link lengths (1), crossing flags (1).
+// navi nodes (14), links (4), 768 filler bytes, navi links (2), link lengths (1), 192 unknown
+// bytes, crossing flags (1), 192 unknown bytes.
 bool RoadPaths::load(const std::string& gameRoot) {
   totalVeh_ = totalPed_ = totalNavi_ = 0;
   int loadedAreas = 0;
@@ -77,7 +78,9 @@ bool RoadPaths::load(const std::string& gameRoot) {
     size_t linksOff = naviOff + (size_t)nNavi * 14;
     size_t naviLinksOff = linksOff + (size_t)nLinks * 4 + 768;
     size_t lenOff = naviLinksOff + (size_t)nLinks * 2;
-    size_t crossOff = lenOff + nLinks;
+    // 192 unknown bytes sit between the link lengths and the crossing flags: with them skipped
+    // the flags are symmetric and 96% of the flagged ped links cut a car path (6% without).
+    size_t crossOff = lenOff + nLinks + 192;
     if (linksOff + (size_t)nLinks * 4 > data.size()) continue;
     nVeh = std::min(nVeh, nNodes);
     nPed = std::min(nPed, nNodes - nVeh);

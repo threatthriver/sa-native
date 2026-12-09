@@ -68,6 +68,12 @@ hear to a WAV, with counts of footsteps, engines, horns, crashes, pain, doors, s
 `--horn` holds the horn for a moment during `--drivetest`. `tools/audiotest.cpp` checks the sound banks,
 the mixer and the radio decoder on their own.
 
+`--pedlog` (with `--snapshot --walk --steps N`) prints pedestrian statistics: distance from the ped
+path network, sharp reversals, time standing in the road, crossings, kerb and light waits, chats,
+pauses, and the ped update time per frame, then one line per ped. `--pedsold` switches the network
+walking off (the old pavement roaming) for before/after comparisons. `--pedcam kerb|cross|chat|pause|walk`
+frames a ped doing that at the end of the run (running on up to 30 s until one does).
+
 `tools/selftest.cpp` parses every map file, model and texture. `tools/phystest.cpp` drops the player at
 Grove Street and checks standing, running and jumping against the real collision data. `tools/poptest.cpp`
 checks the vehicle, ped, colour, car-generator, zone and GXT loaders, and that every car model gets its wheels.
