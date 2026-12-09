@@ -44,10 +44,14 @@ Order is by visual and playable payoff. `[x]` = done and verified, `[ ]` = not s
   grass. Bushes, rocks, cacti and trees from `procobj.dat` (95 rules) scattered on P_* surfaces
   around the player. Still missing: collision for procedural objects, wind bending.
 - [x] Shoreline fade on water (opaque pass writes camera distance to a memoryless R32Float target; water reads it in-tile)
+- [x] F / Enter only enter or exit cars (2 m from the car's footprint; exit on the driver's side,
+  passenger side if walled in); the debug free camera moved to 0. A car left while moving rolls on.
+- [ ] Car-vs-car collision (driven and rolling cars currently pass through parked and traffic cars)
 - [ ] Ped variety: load more of the generic ped models (needed for pedestrians anyway)
 
 ## Later
 - [ ] Vehicles: models, colours, handling.cfg physics, enter and exit
+- [ ] Car enter/exit animations (ped.ifp CAR_* clips, doors opening), drivers in traffic cars and carjacking
 - [ ] Pedestrians and traffic (paths*.ipl, popcycle.dat)
 - [ ] Combat, weapons, health, wanted level
 - [ ] Sound effects and radio
