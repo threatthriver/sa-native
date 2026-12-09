@@ -208,7 +208,13 @@ struct Ped {
   float navT = 0, navLeft = 0, scanT = 0, chatCool = 0, crossLeft = 0;
   uint32_t uid = 0, chatWith = 0;
   const sa::IfpAnim* idle = nullptr;  // clip of a pause, chat or kerb wait (one-shot when idleOnce)
-  bool idleOnce = false, talker = false;
+  const sa::IfpAnim* stance = nullptr;    // standing clip for this walk style
+  const sa::IfpAnim* kerbClip = nullptr;  // looking left and right before crossing
+  float idleT = 0, pace = 1, roleT = 0;
+  int stuckHits = 0;
+  bool idleOnce = false, talker = false, rejoin = false;
+  float segAx = 0, segAy = 0;  // start of this ped's line on the current segment
+  float holdT = 0;             // keeps a sideways shift chosen after getting stuck (e.g. on a pole)
   // --pedlog statistics for this ped.
   float logYaw[12] = {0}, logYawT[12] = {0};
   int logN = 0, logSamples = 0, logRev = 0, logCross = 0;
@@ -2208,7 +2214,7 @@ class Renderer {
         bool fall = psp > 7.5f && U(rng) < 0.55f;
         float k = fall ? 3.5f : 2.4f;
         hitPed(pd, player.pos, nx * k, ny * k, fall ? 1.2f : 0.f, fall);
-      } else if (approach > 0.4f && pd.state == Ped::Wander) {
+      } else if (approach > 0.4f && pd.state == Ped::Wander && pd.nav != Ped::NavCross) {
         pd.state = Ped::Face;  // walked into: stop and look at the player
         pd.stateT = 0;
       }
@@ -2283,6 +2289,7 @@ class Renderer {
         if (pd.fleeLeft <= 0) {
           pd.state = Ped::Wander;
           pd.yaw = pd.body.heading;
+          afterFlee(pd);
           break;
         }
         if (pd.think <= 0) {
@@ -2302,6 +2309,7 @@ class Renderer {
         break;
       }
       case Ped::Wander: {
+        if (wanderStep(pd, dt, in)) break;  // on the ped path network; else roam the pavement
         if (pd.think <= 0) {
           pd.think = 0.3f;
           // Stay on pavement; a ped that ended up elsewhere (after fleeing) may cross anything walkable.
@@ -2324,6 +2332,22 @@ class Renderer {
       pd.slide.x *= k, pd.slide.y *= k;
       if (pd.slide.x * pd.slide.x + pd.slide.y * pd.slide.y < 0.01f) pd.slide = {0, 0, 0};
     }
+    if (in.forward > 0 && pd.body.grounded && pd.body.speed2d < 0.5f * (in.walk ? in.walkSpeedOverride : 1.5f)) {
+      // Held up by a kerb the body spheres can't climb (anything over ~16 cm): step up onto it.
+      float cx = std::cos(in.camYaw), cy = std::sin(in.camYaw);
+      for (float ahead : {0.2f, 0.32f, 0.45f}) {
+        float sx = pd.body.pos.x + cx * ahead, sy = pd.body.pos.y + cy * ahead;
+        sa::Hit g;
+        float gz;
+        if (!groundAt(sx, sy, pd.body.pos.z + 0.6f, pd.body.pos.z - 0.2f, g, gz) || g.normal.z < 0.7f) break;
+        float rise = gz - pd.body.pos.z;
+        if (rise > 0.32f) break;
+        if (rise > 0.05f) {
+          pd.body.pos = {sx, sy, gz + 0.02f};
+          break;
+        }
+      }
+    }
     pd.body.update(collision, in, dt);
     pushOutOfCars(pd.body.pos, 0.35f);
     pd.stuck = pd.body.speed2d < 0.3f && in.forward > 0 ? pd.stuck + dt : 0;
@@ -2333,7 +2357,13 @@ class Renderer {
       float sp = std::clamp(pd.body.speed2d / pd.runSpeed, 0.6f, 1.4f);
       animateInstance(pd.ch, pd.run, 0.15f, true, sp, dt);
     } else if (pd.body.speed2d < 0.2f || pd.state == Ped::Face) {
-      animateInstance(pd.ch, ifp.find("idle_stance"), 0.25f, true, 1.f, dt);
+      // Standing: the clip of a kerb wait, pause or chat (a one-shot plays once), else the stance.
+      const sa::IfpAnim* a = pd.stance ? pd.stance : ifp.find("idle_stance");
+      bool loop = true;
+      bool idling = pd.state == Ped::Wander && (pd.nav == Ped::NavKerb || pd.nav == Ped::NavPause || pd.nav == Ped::NavChat);
+      if (idling && pd.idle && (!pd.idleOnce || pd.idleT < pd.idle->duration - 0.05f))
+        a = layeredClip(pd.idle, a), loop = !pd.idleOnce;
+      animateInstance(pd.ch, a, 0.3f, loop, 1.f, dt);
     } else {
       // pd.walkSpeed is this ped's own walk clip's natural ground speed, so at the ped's
       // target speed this ratio is ~1.0 and the stride matches the ground exactly.
@@ -2371,10 +2401,12 @@ class Renderer {
   struct PedLog {
     bool on = false;
     float sampleT = 0;
-    double pedSeconds = 0, distSum = 0, roadTime = 0, roadStill = 0;
+    double pedSeconds = 0, distSum = 0, roadTime = 0, roadStill = 0, roadishStill = 0;
     float distMax = 0;
     int samples = 0, far3 = 0, reversals = 0, crossings = 0, lightWaits = 0, kerbWaits = 0, chats = 0, pauses = 0;
     int spawnNode = 0, spawnPave = 0, joins = 0;
+    std::vector<float> stepMs;  // per frame: reactions + stepPed for all peds + separation
+    size_t pedCount = 0;
   } pedLog;
   // Every 0.1 s: each wandering ped's distance from the ped path network, whether it stands in a
   // car lane (within 2.5 m of a car path line), and sharp reversals (>120 deg within 1 s of moving).
@@ -2399,6 +2431,7 @@ class Renderer {
         pedLog.roadTime += 0.1;
         if (pd.body.speed2d < 0.3f) pedLog.roadStill += 0.1, pd.logRoadStill += 0.1f;
       }
+      if (pd.body.speed2d < 0.3f && roadish(p)) pedLog.roadishStill += 0.1;
       if (pd.body.speed2d < 0.5f) continue;
       float yaw = std::atan2(pd.body.vel.y, pd.body.vel.x);
       bool rev = false;
@@ -2418,19 +2451,572 @@ class Renderer {
     double mins = std::max(1e-6, L.pedSeconds / 60.0);
     std::fprintf(stderr,
                  "pedlog: %.0f ped-s wandering; path distance mean %.2f m, max %.2f m, %.1f%% of samples > 3 m; "
-                 "sharp reversals %d (%.2f per ped-minute); in a car lane %.1f s, standing there %.1f s; crossings %d, "
+                 "sharp reversals %d (%.2f per ped-minute); in a car lane %.1f s, standing there %.1f s, standing off "
+                 "pavement near a road %.1f s; crossings %d, "
                  "kerb waits %d (light waits %d), chats %d, pauses %d; spawns on nodes %d, on pavement %d, rejoins %d\n",
                  L.pedSeconds, L.samples ? L.distSum / L.samples : 0.0, L.distMax, L.samples ? 100.0 * L.far3 / L.samples : 0.0,
-                 L.reversals, L.reversals / mins, L.roadTime, L.roadStill, L.crossings, L.kerbWaits, L.lightWaits, L.chats,
+                 L.reversals, L.reversals / mins, L.roadTime, L.roadStill, L.roadishStill, L.crossings, L.kerbWaits, L.lightWaits, L.chats,
                  L.pauses, L.spawnNode, L.spawnPave, L.joins);
+    if (!L.stepMs.empty()) {
+      std::vector<float> v = L.stepMs;
+      std::sort(v.begin(), v.end());
+      double sum = 0;
+      for (float x : v) sum += x;
+      std::fprintf(stderr, "pedlog timing: ped step (reactions, %.1f peds avg, animation and skinning included) avg %.3f ms, "
+                   "p50 %.3f, p99 %.3f, max %.3f over %zu frames\n",
+                   (double)L.pedCount / v.size(), sum / v.size(), v[v.size() / 2], v[v.size() * 99 / 100], v.back(), v.size());
+    }
     static const char* navNames[] = {"free", "walk", "kerb", "cross", "pause", "chat"};
     for (auto& pp : peds) {
       const Ped& pd = *pp;
-      std::fprintf(stderr, "  ped %-9s life %5.1f s state %d nav %-5s pos %.1f %.1f path dist mean %.2f max %.2f, reversals %d, "
-                   "crossings %d, standing in a lane %.1f s\n",
-                   pd.model.c_str(), pd.life, (int)pd.state, navNames[pd.nav], pd.body.pos.x, pd.body.pos.y,
-                   pd.logSamples ? pd.logDist / pd.logSamples : 0.f, pd.logDistMax, pd.logRev, pd.logCross, pd.logRoadStill);
+      sa::Hit g;
+      float gz;
+      bool ground = groundAt(pd.body.pos.x, pd.body.pos.y, pd.body.pos.z + 0.5f, pd.body.pos.z - 1.f, g, gz);
+      std::fprintf(stderr, "  ped %-9s life %5.1f s state %d nav %-5s for %4.1f s pos %.1f %.1f %.1f on %s, %.1f m from a car path, "
+                   "speed %.2f shift %.2f/%.2f, path dist mean %.2f max %.2f, reversals %d, crossings %d, standing in a lane %.1f s\n",
+                   pd.model.c_str(), pd.life, (int)pd.state, navNames[pd.nav], pd.navT, pd.body.pos.x, pd.body.pos.y,
+                   pd.body.pos.z, ground && g.material < surfNames.size() ? surfNames[g.material].c_str() : "?",
+                   pedNav.roadDistance(pd.body.pos.x, pd.body.pos.y, pd.body.pos.z, 20.f), pd.body.speed2d, pd.shift,
+                   pd.obsShift, pd.logSamples ? pd.logDist / pd.logSamples : 0.f, pd.logDistMax, pd.logRev, pd.logCross,
+                   pd.logRoadStill);
     }
+  }
+  // Upper-body clips (IDLE_chat, endchat_*, flee_lkaround_01) have no root or leg tracks: the
+  // game plays them over a base clip. Here they get completed once with the base's tracks.
+  std::map<std::pair<const sa::IfpAnim*, const sa::IfpAnim*>, std::unique_ptr<sa::IfpAnim>> layeredClips;
+  const sa::IfpAnim* layeredClip(const sa::IfpAnim* part, const sa::IfpAnim* base) {
+    if (!part || !base || part == base) return part;
+    auto& slot = layeredClips[{part, base}];
+    if (!slot) {
+      slot = std::make_unique<sa::IfpAnim>(*part);
+      for (const sa::IfpTrack& bt : base->tracks) {
+        bool has = false;
+        for (const sa::IfpTrack& t : part->tracks) has = has || t.boneId == bt.boneId;
+        if (!has) slot->tracks.push_back(bt);
+      }
+    }
+    return slot.get();
+  }
+  // Standing and kerb-side clips per walk style.
+  const sa::IfpAnim* stanceFor(const std::string& g) {
+    const char* n = "idle_stance";
+    if (g == "woman" || g == "busywoman" || g == "sexywoman" || g == "pro" || g == "shopping" || g == "oldwoman" ||
+        g == "fatwoman")
+      n = "woman_idlestance";
+    else if (g == "oldman") n = "idlestance_old";
+    else if (g == "fatman" || g == "oldfatman") n = "Idlestance_fat";
+    else if (g == "gang1" || g == "gang2") n = "Idle_Gang1";
+    const sa::IfpAnim* a = ifp.find(n);
+    return a ? a : ifp.find("idle_stance");
+  }
+  const sa::IfpAnim* kerbClipFor(const std::string& g) {
+    const char* n = "roadcross";
+    if (g == "woman" || g == "busywoman" || g == "sexywoman" || g == "pro" || g == "shopping") n = "roadcross_female";
+    else if (g == "oldman" || g == "oldwoman" || g == "fatwoman" || g == "oldfatman") n = "roadcross_old";
+    else if (g == "gang1" || g == "gang2") n = "roadcross_gang";
+    return ifp.find(n);
+  }
+  // A ped segment walked from a to b: ends, unit direction, length and usable width.
+  struct NavSeg {
+    float ax, ay, az, bx, by, bz, dx, dy, len, w;
+  };
+  NavSeg navSeg(sa::PedNodeRef a, sa::PedNodeRef b) const {
+    const sa::PathNode &p = pedNav.node(a), &q = pedNav.node(b);
+    NavSeg s{p.x, p.y, p.z, q.x, q.y, q.z, q.x - p.x, q.y - p.y, 0, std::min(p.width, q.width)};
+    s.len = std::max(0.01f, std::hypot(s.dx, s.dy));
+    s.dx /= s.len, s.dy /= s.len;
+    return s;
+  }
+  // The node to walk to after `at` (coming from `from`): never straight back unless it is a dead
+  // end; straight on is likelier than sharp turns; dead-end stubs and road crossings less likely.
+  sa::PedNodeRef pickNext(sa::PedNodeRef from, sa::PedNodeRef at, uint8_t& cross) {
+    sa::PedNeighbour nb[16];
+    int c = pedNav.neighbours(at, nb, 16);
+    cross = 0;
+    if (c == 0) return {};
+    const sa::PathNode& A = pedNav.node(at);
+    float ix = 0, iy = 0;
+    if (from.valid()) {
+      const sa::PathNode& F = pedNav.node(from);
+      float l = std::max(0.01f, std::hypot(A.x - F.x, A.y - F.y));
+      ix = (A.x - F.x) / l, iy = (A.y - F.y) / l;
+    }
+    bool atStub = pedNav.isStub(at);
+    float w[16], total = 0;
+    for (int k = 0; k < c; k++) {
+      const sa::PathNode& N = pedNav.node(nb[k].n);
+      float l = std::max(0.01f, std::hypot(N.x - A.x, N.y - A.y));
+      float cosT = from.valid() ? ((N.x - A.x) * ix + (N.y - A.y) * iy) / l : 0.f;
+      float wk = (cosT < -0.5f ? 0.04f : 0.3f) + std::max(0.f, cosT) + (cosT > -0.4f ? 0.3f : 0.f);
+      if (nb[k].n == from) wk = c == 1 ? 1.f : 0.f;
+      if (!atStub && pedNav.isStub(nb[k].n)) wk *= 0.08f;
+      if (nb[k].cross & sa::kPedCrossRoad) wk *= 0.7f;
+      w[k] = wk, total += wk;
+    }
+    std::uniform_real_distribution<float> U(0.f, 1.f);
+    float r = U(rng) * total;
+    int pick = c - 1;
+    for (int k = 0; k < c; k++)
+      if ((r -= w[k]) <= 0 && w[k] > 0) {
+        pick = k;
+        break;
+      }
+    if (w[pick] <= 0)
+      for (int k = 0; k < c; k++)
+        if (w[k] > 0) pick = k;
+    cross = nb[pick].cross;
+    return nb[pick].n;
+  }
+  // This ped's own point at node `to` (reached from `from`, leaving to `next`): moved sideways by
+  // its lane times the node's path width, along the corner's mitre so the lines of consecutive
+  // segments meet instead of overshooting.
+  void lanePoint(const Ped& pd, sa::PedNodeRef from, sa::PedNodeRef to, sa::PedNodeRef next, float& x, float& y) const {
+    NavSeg s = navSeg(from, to);
+    float nx = s.dy, ny = -s.dx;
+    if (next.valid() && next != from) {
+      NavSeg t = navSeg(to, next);
+      float mx = nx + t.dy, my = ny - t.dx, ml = std::hypot(mx, my);
+      if (ml > 0.3f) nx = mx / ml, ny = my / ml;
+    }
+    float o = pd.lane * pedNav.node(to).width;
+    x = s.bx + nx * o, y = s.by + ny * o;
+  }
+  // Starts walking from -> to. The ped's line starts where its last one ended when it carries
+  // on from the node it reached, else (joining, turning back mid-way) where it stands.
+  void beginSegment(Ped& pd, sa::PedNodeRef from, sa::PedNodeRef to, uint8_t cross, bool fromHere = false) {
+    if (!fromHere && pd.navTo.valid() && pd.navTo == from && pd.navFrom.valid()) {
+      lanePoint(pd, pd.navFrom, pd.navTo, to, pd.segAx, pd.segAy);
+    } else {
+      pd.segAx = pd.body.pos.x, pd.segAy = pd.body.pos.y;
+    }
+    pd.navFrom = from, pd.navTo = to, pd.navCross = cross;
+    pd.navNext = pickNext(from, to, pd.navNextCross);
+  }
+  // Puts a ped on the nearest ped segment (no road crossings), heading the way it already faces.
+  bool joinNet(Ped& pd, float maxDist) {
+    float t, d;
+    const sa::V3& p = pd.body.pos;
+    int si = pedNav.nearestSegment(p.x, p.y, p.z, maxDist, 3.f, true, t, d);
+    if (si < 0) return false;
+    const sa::PedSeg& s = pedNav.seg(si);
+    NavSeg g = navSeg(s.a, s.b);
+    bool fwd = std::cos(pd.body.heading) * g.dx + std::sin(pd.body.heading) * g.dy >= 0;
+    if (fwd) beginSegment(pd, s.a, s.b, s.cross, true);
+    else beginSegment(pd, s.b, s.a, s.cross, true);
+    pd.nav = Ped::NavWalk;
+    pd.navT = 0, pd.shift = 0, pd.obsShift = 0, pd.stuckHits = 0;
+    pedLog.joins++;
+    return true;
+  }
+  // After running away: look around for a moment, then walk back to the nearest ped path.
+  void afterFlee(Ped& pd) {
+    pd.nav = Ped::NavPause;
+    pd.rejoin = true;
+    pd.navLeft = 2.2f;
+    pd.idle = ifp.find("flee_lkaround_01");
+    pd.idleOnce = true, pd.idleT = 0;
+    pd.chatWith = 0;
+  }
+  // Probably on a road: not on a pavement surface and within 6 m of a car path line (roads and
+  // lawns share surface 0, so the surface alone can't tell). Peds don't stop or chat there.
+  bool roadish(const sa::V3& p) {
+    sa::Hit g;
+    float gz;
+    if (groundAt(p.x, p.y, p.z + 0.5f, p.z - 1.f, g, gz) && pedSurf[g.material]) return false;
+    return pedNav.roadDistance(p.x, p.y, p.z, 6.f) < 6.f;
+  }
+  Ped* pedByUid(uint32_t uid) {
+    for (auto& op : peds)
+      if (op->uid == uid) return op.get();
+    return nullptr;
+  }
+  // Is a point inside a parked or traffic car's box grown by r?
+  bool carBoxHit(float x, float y, float z, float r) {
+    auto test = [&](const ParkedCar& pc) {
+      if (!pc.placed) return false;
+      float dx = x - pc.pos[0], dy = y - pc.pos[1];
+      if (dx * dx + dy * dy > 49.f) return false;
+      auto it = models.find(pc.id);
+      if (it == models.end() || it->second.state != 1) return false;
+      const GpuModel& gm = it->second;
+      float c = std::cos(pc.angle), s = std::sin(pc.angle);
+      float lx = dx * c + dy * s, ly = -dx * s + dy * c, lz = z - pc.pos[2];
+      if (lz < gm.bmin[2] - 1.f || lz > gm.bmax[2]) return false;
+      return lx > gm.bmin[0] - r && lx < gm.bmax[0] + r && ly > gm.bmin[1] - r && ly < gm.bmax[1] + r;
+    };
+    for (auto& kv : parked)
+      if (test(kv.second)) return true;
+    for (auto& tc : traffic)
+      if (tc.speed < 1.f && test(tc.car)) return true;
+    return false;
+  }
+  // Would a car reach the crossing soon? Each moving car's next max(25 m, 3 s) of travel (10 m /
+  // 1.5 s at a ped light, where only red-light runners matter) is tested against the crossing line.
+  bool carDanger(const NavSeg& c, bool light) {
+    auto segSeg = [](float ax, float ay, float bx, float by, float cx, float cy, float dx, float dy) {
+      auto orient = [](float px, float py, float qx, float qy, float rx, float ry) {
+        return (qx - px) * (ry - py) - (qy - py) * (rx - px);
+      };
+      float o1 = orient(ax, ay, bx, by, cx, cy), o2 = orient(ax, ay, bx, by, dx, dy);
+      float o3 = orient(cx, cy, dx, dy, ax, ay), o4 = orient(cx, cy, dx, dy, bx, by);
+      if (((o1 > 0) != (o2 > 0)) && ((o3 > 0) != (o4 > 0))) return 0.f;
+      float t;
+      return std::min(std::min(sa::segDistance2D(ax, ay, cx, cy, dx, dy, t), sa::segDistance2D(bx, by, cx, cy, dx, dy, t)),
+                      std::min(sa::segDistance2D(cx, cy, ax, ay, bx, by, t), sa::segDistance2D(dx, dy, ax, ay, bx, by, t)));
+    };
+    auto danger = [&](float x, float y, float z, float angle, float speed) {
+      float sp = std::fabs(speed);
+      if (sp < 0.7f || std::fabs(z - c.az) > 6.f) return false;
+      float fx = -std::sin(angle), fy = std::cos(angle);
+      if (speed < 0) fx = -fx, fy = -fy;
+      float reach = light ? std::max(10.f, sp * 1.5f) : std::max(25.f, sp * 3.f);
+      float ex = x + fx * reach, ey = y + fy * reach;
+      if (std::fabs(x - c.ax) > reach + c.len + 5 || std::fabs(y - c.ay) > reach + c.len + 5) return false;
+      return segSeg(x - fx * 2.f, y - fy * 2.f, ex, ey, c.ax, c.ay, c.bx, c.by) < 3.f;
+    };
+    for (auto& tc : traffic)
+      if (danger(tc.car.pos[0], tc.car.pos[1], tc.car.pos[2], tc.car.angle, tc.speed)) return true;
+    if ((driving || coasting) && danger(activeCar.pos.x, activeCar.pos.y, activeCar.pos.z, activeCar.angle, activeCar.speed))
+      return true;
+    return false;
+  }
+  // Reached the end node of the walked segment: wait at the kerb, turn back at a dead end, or go on.
+  void arriveNode(Ped& pd, bool kerbAhead) {
+    std::uniform_real_distribution<float> U(0.f, 1.f);
+    if (pd.nav == Ped::NavCross) pedLog.crossings++, pd.logCross++;
+    pd.stuckHits = 0;
+    if (kerbAhead) {
+      pd.nav = Ped::NavKerb;
+      pd.navT = 0, pd.navLeft = 0;
+      pd.idle = pd.kerbClip, pd.idleOnce = true, pd.idleT = 0;
+      pedLog.kerbWaits++;
+      if ((pd.navNextCross & sa::kPedCrossLight) && !sa::RoadPaths::pedsMayCross(timeSeconds)) pedLog.lightWaits++;
+      return;
+    }
+    if (!pd.navNext.valid() || pd.navNext == pd.navFrom) {  // dead end: stand a moment, then go back
+      sa::PedNodeRef back = pd.navFrom;
+      beginSegment(pd, pd.navTo, back, pd.navCross);
+      pd.nav = Ped::NavPause;
+      pd.navLeft = 1.5f + 2.5f * U(rng);
+      pd.idle = U(rng) < 0.5f ? ifp.find("flee_lkaround_01") : ifp.find("XPRESSscratch");
+      pd.idleOnce = true, pd.idleT = 0;
+      pedLog.pauses++;
+      return;
+    }
+    beginSegment(pd, pd.navTo, pd.navNext, pd.navNextCross);
+    pd.nav = (pd.navCross & sa::kPedCrossRoad) ? Ped::NavCross : Ped::NavWalk;
+  }
+  void endChat(Ped& pd) {
+    static const char* bye[] = {"endchat_01", "endchat_02", "endchat_03"};
+    pd.nav = Ped::NavPause;
+    pd.idle = ifp.find(bye[rng() % 3]);
+    pd.idleOnce = true, pd.idleT = 0;
+    pd.navLeft = pd.idle ? pd.idle->duration : 0.5f;
+    pd.chatWith = 0;
+    pd.chatCool = 40.f + 20.f * std::uniform_real_distribution<float>(0.f, 1.f)(rng);
+  }
+  // Wandering on the ped network: walk segment to segment with smooth steering, wait at kerbs,
+  // pause, chat. Returns false for a ped that is off the network (the caller roams the pavement).
+  bool wanderStep(Ped& pd, float dt, sa::PlayerInput& in) {
+    std::uniform_real_distribution<float> U(0.f, 1.f);
+    const sa::V3 pos = pd.body.pos;
+    pd.navT += dt, pd.idleT += dt, pd.scanT -= dt, pd.chatCool -= dt;
+    if (!pedNav.ready()) return false;
+    if (pd.nav == Ped::NavFree) {
+      if (pd.scanT > 0) return false;
+      pd.scanT = 2.f;
+      if (!joinNet(pd, 25.f)) return false;
+    }
+    auto faceTo = [&](float yaw, float rate) {
+      float diff = std::remainder(yaw - pd.body.heading, 6.2831853f);
+      pd.body.heading += std::clamp(diff, -rate * dt, rate * dt);
+      pd.yaw = pd.body.heading;
+    };
+    in.forward = 0;
+    if (pd.nav == Ped::NavPause) {
+      pd.navLeft -= dt;
+      if (pd.navTo.valid() && pd.navLeft < 0.8f && !pd.rejoin) {  // turn to the way on before walking off
+        NavSeg s = navSeg(pd.navFrom, pd.navTo);
+        faceTo(std::atan2(s.dy, s.dx), 3.f);
+      }
+      if (pd.navLeft > 0) return true;
+      if (pd.rejoin || !pd.navTo.valid()) {
+        pd.rejoin = false;
+        if (!joinNet(pd, 40.f)) {
+          pd.nav = Ped::NavFree;
+          pd.scanT = 2.f;
+          return false;
+        }
+      }
+      pd.nav = (pd.navCross & sa::kPedCrossRoad) ? Ped::NavCross : Ped::NavWalk;
+      pd.navT = 0;
+      return true;
+    }
+    if (pd.nav == Ped::NavChat) {
+      Ped* o = pedByUid(pd.chatWith);
+      if (!o || o->state != Ped::Wander || o->nav != Ped::NavChat || o->chatWith != pd.uid) {
+        endChat(pd);
+        return true;
+      }
+      faceTo(std::atan2(o->body.pos.y - pos.y, o->body.pos.x - pos.x), 4.f);
+      pd.navLeft -= dt, pd.roleT -= dt;
+      if (pd.talker && pd.roleT <= 0) {  // take turns talking
+        pd.talker = false, o->talker = true;
+        o->roleT = 2.5f + 2.5f * U(rng);
+      }
+      pd.idle = pd.talker ? ifp.find("IDLE_chat") : nullptr;
+      pd.idleOnce = false;
+      if (pd.navLeft <= 0) endChat(*o), endChat(pd);
+      return true;
+    }
+    if (pd.nav == Ped::NavKerb) {
+      NavSeg c = navSeg(pd.navTo, pd.navNext);
+      faceTo(std::atan2(c.dy, c.dx), 3.f);
+      if (pd.idleT > 6.f + 3.f * U(rng)) pd.idle = pd.kerbClip, pd.idleOnce = true, pd.idleT = 0;  // look again
+      pd.navLeft -= dt;
+      if (pd.navLeft > 0) return true;
+      pd.navLeft = 0.25f;
+      bool light = pd.navNextCross & sa::kPedCrossLight;
+      double cyc = timeSeconds - sa::RoadPaths::kLightCycle * std::floor(timeSeconds / sa::RoadPaths::kLightCycle);
+      bool lightOk = !light || (sa::RoadPaths::pedsMayCross(timeSeconds) && sa::RoadPaths::kLightCycle - cyc > 2.0);
+      float minLook = (pd.navCross & sa::kPedCrossRoad) ? 0.f : 0.8f;  // straight on from a traffic island
+      if (pd.navT >= minLook && lightOk && !carDanger(c, light)) {
+        beginSegment(pd, pd.navTo, pd.navNext, pd.navNextCross);
+        pd.nav = Ped::NavCross;
+        pd.navT = 0;
+        return true;
+      }
+      if (!light && pd.navT > 25.f) {  // traffic never clears: walk on along the kerb instead
+        sa::PedNeighbour nb[16];
+        int n = pedNav.neighbours(pd.navTo, nb, 16);
+        for (int k = 0; k < n; k++)
+          if (!(nb[k].cross & sa::kPedCrossRoad) && (nb[k].n != pd.navFrom || k == n - 1)) {
+            beginSegment(pd, pd.navTo, nb[k].n, nb[k].cross);
+            pd.nav = Ped::NavWalk;
+            pd.navT = 0;
+            break;
+          }
+      }
+      return true;
+    }
+    // NavWalk / NavCross: follow this ped's own line along the segment (pure pursuit).
+    bool crossing = pd.nav == Ped::NavCross;
+    NavSeg s = navSeg(pd.navFrom, pd.navTo);  // the node line (heights, end of the network)
+    // This ped's line: from where its last one ended to its own point at the end node.
+    float ex, ey;
+    lanePoint(pd, pd.navFrom, pd.navTo, pd.navNext, ex, ey);
+    float ldx = ex - pd.segAx, ldy = ey - pd.segAy, len = std::hypot(ldx, ldy);
+    if (len < 0.05f) ldx = s.dx, ldy = s.dy, len = 0.05f;
+    else ldx /= len, ldy /= len;
+    float rx = ldy, ry = -ldx;  // right of the walking direction
+    float off = pd.shift;       // passing people and obstacles
+    float p0x = pd.segAx + rx * off, p0y = pd.segAy + ry * off;
+    float along = (pos.x - p0x) * ldx + (pos.y - p0y) * ldy;
+    float lat = (pos.x - p0x) * rx + (pos.y - p0y) * ry;
+    float remaining = len - along;
+    float pathZ = s.az + (s.bz - s.az) * std::clamp(along / len, 0.f, 1.f);
+    if (std::fabs(lat) > 8.f || along < -8.f || remaining < -8.f || std::fabs(pos.z - pathZ) > 4.f) {
+      // Shoved, teleported or lost: back onto the nearest segment.
+      if (!joinNet(pd, 40.f)) {
+        pd.nav = Ped::NavFree;
+        pd.scanT = 2.f;
+        return false;
+      }
+      return true;
+    }
+    bool haveNext = pd.navNext.valid();
+    bool deadEnd = !haveNext || pd.navNext == pd.navFrom;
+    bool kerbAhead = haveNext && !deadEnd && (pd.navNextCross & sa::kPedCrossRoad);
+    bool stopAtEnd = kerbAhead || deadEnd;
+    const float L = crossing ? 1.2f : 1.5f;
+    NavSeg n2{};
+    float cornerCos = -1, n2x = 0, n2y = 0;
+    if (!stopAtEnd) {  // direction of the next part of this ped's line (its far end approximated)
+      n2 = navSeg(pd.navTo, pd.navNext);
+      float o2 = pd.lane * pedNav.node(pd.navNext).width;
+      n2x = n2.bx + n2.dy * o2 - ex, n2y = n2.by - n2.dx * o2 - ey;
+      float l2 = std::hypot(n2x, n2y);
+      if (l2 > 0.05f) n2x /= l2, n2y /= l2;
+      else n2x = n2.dx, n2y = n2.dy;
+      cornerCos = ldx * n2x + ldy * n2y;
+    }
+    bool blend = !stopAtEnd && cornerCos > -0.3f;
+    float aimX, aimY;
+    if (blend && remaining < L) {  // cut the corner onto the next part of the line
+      float k = L - std::max(remaining, 0.f);
+      aimX = ex + n2y * off + n2x * k, aimY = ey - n2x * off + n2y * k;
+    } else {
+      float a = std::clamp(along + L, 0.f, len);
+      aimX = p0x + ldx * a, aimY = p0y + ldy * a;
+    }
+    float endD = std::hypot(p0x + ldx * len - pos.x, p0y + ldy * len - pos.y);
+    bool arrived = stopAtEnd ? (remaining < 0.3f || endD < 0.35f) : blend ? (remaining < 0.6f || endD < 0.8f)
+                                                                         : (remaining < 0.35f || endD < 0.45f);
+    if (arrived) {
+      arriveNode(pd, kerbAhead);
+      if (pd.nav != Ped::NavWalk && pd.nav != Ped::NavCross) return true;
+    }
+    // Scans a few times a second: walls and parked cars on the line ahead, chats, pauses.
+    if (pd.scanT <= 0) {
+      pd.scanT = 0.35f + 0.1f * U(rng);
+      static const float cands[] = {0.f, 0.8f, -0.8f, 1.5f, -1.5f};
+      auto clear = [&](float c) {  // is this ped's line moved c to the right free ahead?
+        for (float ahead : {0.4f, 1.3f, 2.6f}) {
+          float x = pd.segAx + rx * c + ldx * (along + ahead), y = pd.segAy + ry * c + ldy * (along + ahead);
+          if (carBoxHit(x, y, pos.z + 0.5f, 0.45f)) return false;
+        }
+        float a2 = along + 2.6f;
+        float x = pd.segAx + rx * c + ldx * a2, y = pd.segAy + ry * c + ldy * a2;
+        float z = s.az + (s.bz - s.az) * std::clamp(a2 / len, 0.f, 1.f);
+        sa::Hit h = collision.raycast({pos.x, pos.y, pos.z + 0.9f}, {x, y, std::max(z, pos.z) + 0.9f});
+        return !h.hit || std::fabs(h.normal.z) > 0.6f;  // walls block; slopes and steps don't
+      };
+      if (pd.holdT > 0) {
+      } else if (clear(0.f)) pd.obsShift = 0;
+      else if (!clear(pd.obsShift))
+        for (float c : cands)
+          if (c != 0.f && clear(c)) {
+            pd.obsShift = c;
+            break;
+          }
+      if (!crossing && pd.chatCool <= 0 && pd.life > 4.f) {  // two people meeting may stop for a chat
+        int chatting = 0;
+        for (auto& op : peds) chatting += op->nav == Ped::NavChat;
+        for (auto& op : peds) {
+          Ped& o = *op;
+          if (&o == &pd || o.state != Ped::Wander || o.nav != Ped::NavWalk || o.chatCool > 0 || o.life < 4.f) continue;
+          float dx = o.body.pos.x - pos.x, dy = o.body.pos.y - pos.y, d2 = dx * dx + dy * dy;
+          if (d2 < 0.9f * 0.9f || d2 > 2.4f * 2.4f || std::fabs(o.body.pos.z - pos.z) > 0.8f) continue;
+          if ((chatting + 2) * 3 > (int)peds.size() + 3 || U(rng) > 0.35f || roadish(pos) || roadish(o.body.pos)) {
+            pd.chatCool = 8.f;  // not now: ask again a bit later
+            break;
+          }
+          pd.nav = o.nav = Ped::NavChat;
+          pd.chatWith = o.uid, o.chatWith = pd.uid;
+          pd.navLeft = o.navLeft = 6.f + 7.f * U(rng);
+          pd.talker = true, o.talker = false;
+          pd.roleT = 2.f + 2.5f * U(rng);
+          pd.idleT = o.idleT = 0;
+          pd.navT = o.navT = 0;
+          pedLog.chats++;
+          return true;
+        }
+      }
+      if (!crossing && remaining > 2.5f && along > 1.f && U(rng) < 0.4f / 70.f && !roadish(pos)) {  // stop a few seconds
+        pd.nav = Ped::NavPause;
+        pd.navLeft = 2.5f + 3.5f * U(rng);
+        float r = U(rng);
+        pd.idle = r < 0.35f ? ifp.find("XPRESSscratch") : r < 0.65f ? ifp.find("flee_lkaround_01") : nullptr;
+        pd.idleOnce = true, pd.idleT = 0;
+        pedLog.pauses++;
+        return true;
+      }
+    }
+    // People ahead: drift sideways, passing on the right when head-on.
+    float fx = std::cos(pd.yaw), fy = std::sin(pd.yaw), mySp = pd.body.speed2d;
+    float want = 0;
+    auto avoid = [&](const sa::V3& op, const sa::V3& ov, float radius) {
+      float dx = op.x - pos.x, dy = op.y - pos.y;
+      float f = dx * fx + dy * fy;
+      if (f < 0.2f || f > 4.f || std::fabs(op.z - pos.z) > 1.5f) return;
+      float l = -dx * fy + dy * fx;  // + = on my left
+      float closing = mySp - (ov.x * fx + ov.y * fy);
+      if (closing < 0.25f && f > 1.f) return;  // walking away at my pace
+      float need = 0.75f + radius;
+      if (std::fabs(l) > need) return;
+      float side = l < -0.15f ? -1.f : 1.f;  // obstacle on my right: go left; else go right
+      want += side * (need - std::fabs(l)) * (1.f - f / 4.f) * 1.6f;
+    };
+    for (auto& op : peds)
+      if (op.get() != &pd) avoid(op->body.pos, op->body.vel, 0.35f);
+    if (!driving) avoid(player.pos, player.vel, 0.4f);
+    want = std::clamp(want, -1.4f, 1.4f);
+    pd.shift += (std::clamp(want + pd.obsShift, -1.6f, 1.6f) - pd.shift) * std::min(1.f, 3.f * dt);
+    // Stuck against something the scans can't see (thin poles): step right, then left, then go
+    // back; just short of a kerb or dead end, simply stop there.
+    pd.holdT -= dt;
+    if (pd.stuck > 0.6f) {
+      pd.stuck = 0;
+      if (stopAtEnd && remaining < 2.5f) {
+        arriveNode(pd, kerbAhead);
+        return true;
+      }
+      if (++pd.stuckHits >= 3) {
+        beginSegment(pd, pd.navTo, pd.navFrom, pd.navCross, true);
+        pd.stuckHits = 0;
+      } else {
+        pd.obsShift = (pd.stuckHits == 1 ? 1.f : -1.f) * (0.7f + 0.5f * U(rng));
+        pd.holdT = 2.5f;
+      }
+    }
+    // Turn-rate limited steering towards the aim point; slower through sharp turns and when stopping.
+    float diff = std::remainder(std::atan2(aimY - pos.y, aimX - pos.x) - pd.yaw, 6.2831853f);
+    pd.yaw = std::remainder(pd.yaw + std::clamp(diff, -3.2f * dt, 3.2f * dt), 6.2831853f);
+    float k = 1.f - std::clamp((std::fabs(diff) - 0.35f) / 1.5f, 0.f, 0.4f);
+    if (stopAtEnd && remaining < 0.8f) k *= 0.75f;
+    k *= pd.pace * (crossing ? 1.3f : 1.f);
+    in.forward = 1;
+    in.camYaw = pd.yaw;
+    in.walkSpeedOverride = pd.walkSpeed * std::clamp(k, 0.6f, 1.4f);
+    return true;
+  }
+  // A spawn point on the ped network between rMin and rMax from the player (out of the camera's
+  // view when closer than 50 m), weighted by segment length and the nodes' spawn rates. netNear
+  // tells whether any ped segment exists nearby at all (else the caller uses the pavement method).
+  std::vector<int> spawnSegs;
+  std::vector<float> spawnCum;
+  bool spawnSpotOnNet(bool initial, float rMin, float rMax, float& x, float& y, float& gz, int& si, float& st, bool& netNear) {
+    std::uniform_real_distribution<float> U(0.f, 1.f);
+    netNear = false;
+    if (!pedNav.ready()) return false;
+    pedNav.segmentsNear(player.pos.x, player.pos.y, rMax, spawnSegs);
+    spawnCum.clear();
+    size_t w = 0;
+    float total = 0;
+    for (int i : spawnSegs) {
+      const sa::PedSeg& s = pedNav.seg(i);
+      const sa::PathNode &a = pedNav.node(s.a), &b = pedNav.node(s.b);
+      if (std::fabs(0.5f * (a.z + b.z) - player.pos.z) > 25.f) continue;
+      float t, d = sa::segDistance2D(player.pos.x, player.pos.y, a.x, a.y, b.x, b.y, t);
+      if (d > rMax) continue;
+      netNear = true;
+      if ((s.cross & sa::kPedCrossRoad) || s.spawn <= 0) continue;
+      if (std::max(std::hypot(a.x - player.pos.x, a.y - player.pos.y), std::hypot(b.x - player.pos.x, b.y - player.pos.y)) < rMin)
+        continue;
+      total += s.len * s.spawn;
+      spawnSegs[w++] = i;
+      spawnCum.push_back(total);
+    }
+    spawnSegs.resize(w);
+    if (spawnSegs.empty()) return false;
+    float f[3], r[3], u[3];
+    cam.basis(f, r, u);
+    float fl = std::max(1e-3f, std::hypot(f[0], f[1]));
+    for (int attempt = 0; attempt < 6; attempt++) {
+      size_t k = std::lower_bound(spawnCum.begin(), spawnCum.end(), U(rng) * total) - spawnCum.begin();
+      k = std::min(k, spawnSegs.size() - 1);
+      const sa::PedSeg& s = pedNav.seg(spawnSegs[k]);
+      const sa::PathNode &a = pedNav.node(s.a), &b = pedNav.node(s.b);
+      float t = U(rng), side = (U(rng) - 0.5f) * std::min(a.width, b.width);
+      float dx = (b.x - a.x) / s.len, dy = (b.y - a.y) / s.len;
+      float px = a.x + (b.x - a.x) * t + dy * side, py = a.y + (b.y - a.y) * t - dx * side, pz = a.z + (b.z - a.z) * t;
+      float dist = std::hypot(px - player.pos.x, py - player.pos.y);
+      if (dist < rMin || dist > rMax) continue;
+      if (!initial && dist < 50.f) {
+        float vx = px - cam.pos[0], vy = py - cam.pos[1], vl = std::max(1e-3f, std::hypot(vx, vy));
+        if ((vx * f[0] + vy * f[1]) / (vl * fl) > std::cos(1.0f)) continue;  // in view
+      }
+      bool crowded = false;
+      for (auto& op : peds)
+        if (std::fabs(op->body.pos.x - px) < 1.5f && std::fabs(op->body.pos.y - py) < 1.5f) crowded = true;
+      if (crowded || carBoxHit(px, py, pz + 0.5f, 0.5f)) continue;
+      sa::Hit h;
+      if (!groundAt(px, py, pz + 2.f, pz - 3.f, h, gz) || h.normal.z < 0.7f) continue;
+      if (!pedSurf[h.material] && pedNav.roadDistance(px, py, gz, 6.f) < 6.f) continue;  // not in the road
+      x = px, y = py, si = spawnSegs[k], st = t;
+      return true;
+    }
+    return false;
   }
   void updatePeds(float dt) {
     // Despawn far peds.
@@ -2455,43 +3041,98 @@ class Renderer {
     while (peds.size() < maxPeds && (populateNow || pedSpawnTimer <= 0) && tries-- > 0) {
       std::vector<std::string> pool = pedPool();
       if (pool.empty()) break;
-      float ang = U(rng) * 6.2831853f, dist = (populateNow ? 6.f : 30.f) + U(rng) * (populateNow ? 50.f : 32.f);
-      float x = player.pos.x + std::cos(ang) * dist, y = player.pos.y + std::sin(ang) * dist;
-      sa::Hit h;
-      float gz;
-      if (!groundAt(x, y, player.pos.z + 25.f, player.pos.z - 25.f, h, gz)) continue;
-      if (!pedSurf[h.material] || h.normal.z < 0.85f) continue;
+      // On the ped path network when there is one nearby, else on a random pavement spot.
+      float rMin = populateNow ? 6.f : 30.f, rMax = populateNow ? 56.f : 62.f;
+      float x = 0, y = 0, gz = 0, segT = 0;
+      int seg = -1;
+      bool netNear = false;
+      if (!spawnSpotOnNet(populateNow, rMin, rMax, x, y, gz, seg, segT, netNear)) {
+        if (netNear) continue;
+        float ang = U(rng) * 6.2831853f, dist = rMin + U(rng) * (rMax - rMin);
+        x = player.pos.x + std::cos(ang) * dist, y = player.pos.y + std::sin(ang) * dist;
+        sa::Hit h;
+        if (!groundAt(x, y, player.pos.z + 25.f, player.pos.z - 25.f, h, gz)) continue;
+        if (!pedSurf[h.material] || h.normal.z < 0.85f) continue;
+      }
       std::string model = pool[rng() % pool.size()];
       CharTemplate* t = requestPedTemplate(model, populateNow);
       if (t->state != 1) {
         pedSpawnTimer = 0.1f;
         break;
       }
-      auto pd = std::make_unique<Ped>();
-      pd->model = model;
-      initInstance(pd->ch, *t);
-      pd->body.pos = {x, y, gz + 0.05f};
-      pd->yaw = U(rng) * 6.2831853f;
-      pd->body.heading = pd->yaw;
-      pd->think = U(rng) * 0.3f;
-      pd->walk = walkAnimFor(t->animGroup);
-      float ns = sa::naturalSpeed(pd->walk);
-      if (ns > 0.1f) pd->walkSpeed = ns;  // else keep the walk_player fallback above
-      pd->run = runAnimFor(t->animGroup);
-      float rs = sa::naturalSpeed(pd->run);
-      if (rs > 0.5f) pd->runSpeed = rs;
-      const std::string& ptype = pop.peds[pop.pedByName[model]].pedType;
-      pd->gang = ptype.rfind("GANG", 0) == 0;
-      pd->female = ptype == "CIVFEMALE" || ptype == "PROSTITUTE";
-      pd->uid = nextPedUid++;
-      pedLog.spawnPave++;
-      peds.push_back(std::move(pd));
+      auto make = [&](const std::string& model, const CharTemplate* t, float x, float y, float gz) {
+        auto pd = std::make_unique<Ped>();
+        pd->model = model;
+        initInstance(pd->ch, *t);
+        pd->body.pos = {x, y, gz + 0.05f};
+        pd->yaw = U(rng) * 6.2831853f;
+        pd->body.heading = pd->yaw;
+        pd->think = U(rng) * 0.3f;
+        pd->walk = walkAnimFor(t->animGroup);
+        float ns = sa::naturalSpeed(pd->walk);
+        if (ns > 0.1f) pd->walkSpeed = ns;  // else keep the walk_player fallback above
+        pd->run = runAnimFor(t->animGroup);
+        float rs = sa::naturalSpeed(pd->run);
+        if (rs > 0.5f) pd->runSpeed = rs;
+        const std::string& ptype = pop.peds[pop.pedByName[model]].pedType;
+        pd->gang = ptype.rfind("GANG", 0) == 0;
+        pd->female = ptype == "CIVFEMALE" || ptype == "PROSTITUTE";
+        pd->uid = nextPedUid++;
+        pd->stance = stanceFor(t->animGroup);
+        pd->kerbClip = kerbClipFor(t->animGroup);
+        pd->pace = 0.92f + 0.16f * U(rng);
+        pd->lane = U(rng) - 0.5f;
+        pd->chatCool = 5.f + 20.f * U(rng);
+        peds.push_back(std::move(pd));
+        return peds.back().get();
+      };
+      Ped* pd = make(model, t, x, y, gz);
+      if (seg >= 0) {
+        const sa::PedSeg& s = pedNav.seg(seg);
+        bool fwd = U(rng) < 0.5f;
+        beginSegment(*pd, fwd ? s.a : s.b, fwd ? s.b : s.a, s.cross);
+        NavSeg g = navSeg(pd->navFrom, pd->navTo);
+        pd->yaw = pd->body.heading = std::atan2(g.dy, g.dx);
+        float side = (x - g.ax) * g.dy - (y - g.ay) * g.dx;  // spawned this far right of the line
+        if (g.w > 0.05f) pd->lane = std::clamp(side / g.w, -0.5f, 0.5f);
+        pd->nav = Ped::NavWalk;
+        pedLog.spawnNode++;
+        // Now and then two people stand chatting where they appear.
+        std::string m2 = pool[rng() % pool.size()];
+        const CharTemplate* t2 = pedTpl.count(m2) ? pedTpl[m2].get() : nullptr;
+        float px = x + g.dx * 1.2f, py = y + g.dy * 1.2f;
+        sa::Hit h2;
+        float gz2;
+        if (peds.size() < maxPeds && U(rng) < 0.15f && t2 && t2->state == 1 && !roadish(pd->body.pos) &&
+            groundAt(px, py, gz + 1.f, gz - 1.f, h2, gz2) && std::fabs(gz2 - gz) < 0.3f && !carBoxHit(px, py, gz + 0.5f, 0.4f) &&
+            !collision.raycast({x, y, gz + 0.9f}, {px, py, gz2 + 0.9f}).hit) {
+          Ped* o = make(m2, t2, px, py, gz2);
+          o->lane = pd->lane;
+          beginSegment(*o, pd->navTo, pd->navFrom, s.cross, true);
+          o->yaw = o->body.heading = pd->yaw + 3.14159265f;
+          pd->nav = o->nav = Ped::NavChat;
+          pd->chatWith = o->uid, o->chatWith = pd->uid;
+          pd->navLeft = o->navLeft = 6.f + 12.f * U(rng);
+          pd->talker = true, o->talker = false;
+          pd->roleT = 2.f + 2.5f * U(rng);
+          pedLog.spawnNode++, pedLog.chats++;
+        }
+      } else {
+        pd->scanT = 2.f;  // roams the pavement, looking for the ped network now and then
+        pedLog.spawnPave++;
+      }
       pedSpawnTimer = 0.35f;
     }
+    auto tStep = std::chrono::steady_clock::now();
     reactToPlayer();
     for (auto& pp : peds) stepPed(*pp, dt);
     separatePeds();
-    if (pedLog.on) pedLogSample(dt);
+    if (pedLog.on) {
+      double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tStep).count();
+      pedLog.stepMs.push_back((float)ms);
+      pedLog.pedCount += peds.size();
+      pedLogSample(dt);
+    }
     populateNow = false;
   }
   // Parked cars from the map's car generators (random models from cargrp.dat where the map says -1).
@@ -4252,6 +4893,7 @@ static bool gSnapCrowd = false, gSnapDrive = false;
 static std::vector<int> gSnapKeyF;
 static std::string gAudioOut;  // test hook: write the sound of the scripted run to this WAV
 static bool gSnapHorn = false;  // hold the horn from step 150 (with --drivetest)
+static std::string gPedCam;     // --pedcam kerb|chat|cross|pause|walk: frame a ped doing that
 static void writeWav(const std::string& path, const std::vector<float>& st, int rate) {
   FILE* f = std::fopen(path.c_str(), "wb");
   if (!f) return;
@@ -4333,6 +4975,7 @@ static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
           pd.body.vel = {0, 0, 0};
           pd.yaw = pd.body.heading = r.cam.yaw + 3.14159265f;
           pd.state = Ped::Wander;
+          pd.nav = Ped::NavFree, pd.scanT = 3.f;  // walk straight at him for a while (no path following)
         }
       }
       for (int ks : gSnapKeyF)
@@ -4393,6 +5036,21 @@ static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
     std::fprintf(stderr, "savetest: write %s, saved %.2f %.2f %.2f h %.2f, loaded %.2f %.2f %.2f h %.2f money %d\n",
                  w ? "ok" : "FAILED", before.x, before.y, before.z, hrs, r.player.pos.x, r.player.pos.y, r.player.pos.z,
                  r.clockHours, r.stats.money);
+  }
+  if (!gPedCam.empty() && r.walkMode) {  // test hook: look at a ped that is waiting, chatting, crossing...
+    static const char* modes[] = {"free", "walk", "kerb", "cross", "pause", "chat"};
+    const Ped* pick = nullptr;
+    for (auto& pp : r.peds)
+      if (pp->state == Ped::Wander && gPedCam == modes[pp->nav] && (!pick || pp->navT > pick->navT)) pick = pp.get();
+    if (!pick && !r.peds.empty()) pick = r.peds[0].get();
+    if (pick) {
+      float yaw = pick->body.heading + 2.4f;  // in front of it, a little to one side
+      r.cam.pos[0] = pick->body.pos.x + std::cos(yaw) * 6.5f, r.cam.pos[1] = pick->body.pos.y + std::sin(yaw) * 6.5f;
+      r.cam.pos[2] = pick->body.pos.z + 2.6f;
+      r.cam.yaw = yaw + 3.14159265f, r.cam.pitch = -0.28f;
+      std::fprintf(stderr, "pedcam: %s ped %s at %.1f %.1f (nav %s for %.1f s)\n", gPedCam.c_str(), pick->model.c_str(),
+                   pick->body.pos.x, pick->body.pos.y, modes[pick->nav], pick->navT);
+    }
   }
   auto t0 = Clock::now();
   // Stream until nothing visible is missing.
@@ -4811,6 +5469,7 @@ int main(int argc, const char** argv) {
       else if (a == "--sprint") gSnapSprint = true;
       else if (a == "--crowd") gSnapCrowd = true;
       else if (a == "--pedlog") r->pedLog.on = true;
+      else if (a == "--pedcam" && i + 1 < argc) gPedCam = argv[++i];
       else if (a == "--savetest" && i + 1 < argc) gSaveTest = std::atoi(argv[++i]) - 1;
       else if (a == "--drivetest") gSnapDrive = true;
       else if (a == "--keyf" && i + 1 < argc) gSnapKeyF.push_back(std::atoi(argv[++i]));
