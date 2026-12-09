@@ -44,10 +44,19 @@ workstream runs on its own branch and is merged after its tests pass.
   peds only sidestep those after getting stuck on them
 - [ ] Peds follow the shared light cycle only; real per-junction ped signals and jaywalking are not done
 ### W4 Frontend (src/main.mm)
-- [ ] One cursor only (hide the macOS cursor while the game's own pointer is drawn)
-- [ ] Loading screens: the game's loadsc0-14 pictures with a progress bar at startup, new game and load
-- [ ] Move debug toggles off the original controls (G, V, P, T, 1-5, [ ], , . 0)
-- [ ] Startup: logo / title flow like the original (videos need an own MPEG-1 decoder: later)
+- [x] One cursor only: syncCursor() hides the macOS cursor over the view while a menu or loading screen is up
+  (the game pointer is drawn instead, also on the map page) and shows it outside the view, when the app is
+  in the background and on quit (tracking area + activation notifications + a per-frame check)
+- [x] Loading screens: window opens at once, loadsc1-14 picture + progress bar + loading tune while init runs
+  on a loader thread; New Game / Load Game / Start New Game stream the start area behind the loading screen
+  (>= 1.75 s), then fade in; `--menu loading` snapshot hook reports late-streamed models
+- [x] Debug toggles moved off the original controls: F5-F10 or Control+key (HUD, grass, peds, cars, clock,
+  free camera), Ctrl+1-5 teleport, Ctrl+[ ] draw distance, Ctrl+, . time
+- [~] Startup: title fades like the original (0.8 s in, hold, 0.8 s out, 5 s). american.gxt has no PC
+  "press any key" text, so no prompt. The original shows title_pc_us before the loading pictures; here it
+  comes after them. Videos need an own MPEG-1 decoder: later
+- [ ] Loading screen: cycle pictures every 5 s on long loads (the original's splash change); progress bar
+  inside world.load / collision.build for finer steps
 ### W5 Vehicle visuals (src/formats.cpp vehicle DFF, car drawing in src/main.mm)
 - [x] Wheels as separate parts: spin with speed, front wheels steer, follow the suspension (wheelOffset; needs W1 to fill it),
   middle axles on trucks/buses spin, wheel shadows use the same transforms; traffic steer from the yaw rate until W2 sets it

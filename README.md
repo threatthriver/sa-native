@@ -17,22 +17,33 @@ The app looks for a `GTA San Andreas` folder next to (or above) itself. Otherwis
 
 ## Frontend
 
-The game opens like the original: the title screen (`title_pc_us` from loadscs.txd), then the main menu
-with the game's menu art (fronten2/3.txd), fonts and text from american.gxt.
+The game opens like the original: the window appears at once with a loading screen (a random loadsc1-14
+picture from loadscs.txd, the light grey progress bar, the loading tune) while the world loads on a
+background thread, then the title screen (`title_pc_us`), then the main menu with the game's menu art
+(fronten2/3.txd), fonts and text from american.gxt. New Game, Load Game and Start New Game show the
+loading screen again until everything around the start position has streamed in (at least 1.75 s), then
+fade into the game.
 
 - Main menu: Start Game (New Game; Load Game is greyed out until saving exists), Options, Quit Game
 - Esc in game opens the pause menu: Resume, Map (full radar map with the player blip, zoom with + / - or
   the scroll wheel), Start New Game, Options, Quit Game (with the original confirmation text)
 - Options: Display Setup (brightness, draw distance, frame limiter, HUD, grass, pedestrians, parked cars),
   Controller Setup (key list) and Audio Setup (radio volume, SFX volume, radio station)
-- Keyboard (arrows or W/S, Enter, Esc) and mouse (hover and click, game cursor) both work
+- Keyboard (arrows or W/S, Enter, Esc) and mouse (hover and click) both work. Over the game window the
+  menus show only the game's own pointer; the macOS cursor comes back when the mouse leaves the window
+  or the app is in the background
 
 `--nomenu` skips straight into the game. `--snapshot out.png --menu main|pause|options|display|controls|map|quit|title`
-renders a menu page offscreen.
+renders a menu page offscreen. `--snapshot out.png --menu loading` starts a new game behind the loading screen,
+saves the screen when the bar is half full and prints how long loading took and what still streamed in during
+the first 1.5 s of play.
 
 ## Controls
 
-| Key | On foot (default) | Flying (press 0) |
+Plain letter and digit keys only do what they do in the original game. The debug toggles are on F5-F10
+(hold fn on a Mac keyboard) or Control plus a key.
+
+| Key | On foot (default) | Flying (debug free camera) |
 | --- | --- | --- |
 | Click | Capture mouse look | same |
 | Esc | Pause menu | same |
@@ -42,15 +53,22 @@ renders a menu page offscreen.
 | Space | Jump | Up (E also) |
 | Q / C | | Down |
 | Enter / F | Enter the car within 2 m, or get out (W/S drive, A/D steer, Space handbrake); a car left while moving rolls on; away from cars does nothing | |
-| 0 | Debug free camera (fly) | Land here on foot |
-| 1-5 | Grove Street, Downtown LS, San Fierro, Las Venturas, Mount Chiliad | same |
-| [ / ] | Draw distance | same |
-| , / . | Time back / forward one hour | same |
-| T | Freeze or resume the clock | same |
-| G / H | Grass on or off / HUD on or off (H is the horn in a car) | same |
 | H (in a car) | Horn | |
 | R / mouse wheel (in a car) | Next / previous radio station (wheel), next station (R) | |
-| P / V | Pedestrians on or off / parked cars on or off | same |
+
+Debug keys:
+
+| Key | Action |
+| --- | --- |
+| F5 or Ctrl+H | HUD on or off |
+| F6 or Ctrl+G | Grass on or off |
+| F7 or Ctrl+P | Pedestrians on or off |
+| F8 or Ctrl+V | Parked cars on or off |
+| F9 or Ctrl+T | Freeze or resume the clock |
+| F10 or Ctrl+0 | Free camera (fly); again to land on foot under the camera |
+| Ctrl+1 to Ctrl+5 | Teleport: Grove Street, Downtown LS, San Fierro, Las Venturas, Mount Chiliad |
+| Ctrl+[ / Ctrl+] | Draw distance |
+| Ctrl+, / Ctrl+. | Time back / forward one hour |
 
 ## Offscreen test render
 
