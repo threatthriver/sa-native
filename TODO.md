@@ -5,13 +5,19 @@ workstream runs on its own branch and is merged after its tests pass.
 
 ## Batch 1 (in progress)
 ### W1 Vehicle physics (src/vehicle.*, handling.cfg)
-- [ ] Rigid-body car: mass, turn mass, centre of mass, drag, from the full handling.cfg line
-- [ ] Per-wheel raycast suspension (force, damping, upper/lower limits, bias) and weight transfer
-- [ ] Tyre model: traction multiplier/loss/bias, slip-based grip, handbrake slides, wheelspin
-- [ ] Gearbox (gear count, drive type F/R/4, engine inertia), brakes with brake bias, reverse
-- [ ] Body roll/pitch from the simulation, flipping over, landing from jumps
-- [ ] Car-vs-car collision (driven and rolling car against parked and traffic cars), impulses
-- [ ] Wall collision with a box instead of three spheres
+- [x] Rigid-body car: mass, turn mass, centre of mass, drag, from the full handling.cfg line (240 Hz substeps)
+- [x] Per-wheel raycast suspension (force, damping, upper/lower limits, bias) and weight transfer
+- [x] Tyre model: traction multiplier/loss/bias, slip-based grip, handbrake slides, wheelspin
+- [x] Gearbox (gear count, drive type F/R/4, engine inertia), brakes with brake bias, reverse
+- [x] Body roll/pitch from the simulation, flipping over, landing from jumps
+- [x] Car-vs-car collision (driven and rolling car against parked and traffic cars), impulses
+- [x] Wall collision with a shell of spheres instead of three spheres (impulses with spin and wall friction)
+- [ ] Left over: tyre grip per surface (surfinfo.dat), wheel positions from the DFF wheel dummies (now from
+      the bounding box), parked cars keep only yaw (a car left on its roof pops upright when it parks),
+      shoved parked/traffic cars don't collide with each other, linerun accelerates like a saloon (its
+      handling line has the same engineAccel as the Landstalker), no air control, no damage
+- tools/vehtest.cpp: 0-100, top speed, braking, cornering, lane change, handbrake, rest/slope drift, kerb,
+  drop, roll-over, wall at 50 m/s and car-vs-car checks on real map geometry
 ### W2 Traffic AI (updateTraffic in src/main.mm, src/paths.*)
 - [x] Load the full path files: ped nodes, navi nodes (lanes, direction, traffic lights), link lengths, crossings
 - [ ] Drive in real lanes from navi nodes (lane count per direction, right-hand traffic), smooth curves

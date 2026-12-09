@@ -19,8 +19,11 @@ constexpr float kDt = 1.0f / 60.0f;
 constexpr float kPi = 3.14159265f;
 
 // The LS airport apron: flat (z 12.55, normal 1.0) and clear of objects along y = -2560 from x 1360
-// to 2148 (checked by the probe below). Straight runs wrap back to the start of this strip.
+// to 2148 (checked below). Straight runs wrap back to the start of this strip. Cornering runs use
+// the clear band x 1450..2100, y -2508..-2442 north of it (runway signs stand at y -2511..-2517 and
+// -2575, hangar blocks at y -2531..-2554).
 constexpr float kStripY = -2560.f, kStripX0 = 1380.f, kStripX1 = 2120.f;
+constexpr float kBandY0 = -2506.f;  // southern edge of the clear band (turn left = north into it)
 
 struct Car {
   std::string name;
@@ -38,6 +41,7 @@ bool finiteState(const sa::VehicleState& s) {
 struct Bench {
   const sa::CollisionWorld& cw;
   int nanCount = 0;
+  int bumps = 0;  // updates with a body contact impulse (walls, objects): should stay 0 on open ground
   double updMs = 0, updMax = 0;
   long updN = 0;
   void step(sa::VehicleState& s, const sa::HandlingData& hd, const sa::VehicleInput& in, bool wrap = false) {
@@ -46,6 +50,7 @@ struct Bench {
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     updMs += ms, updN++, updMax = std::max(updMax, ms);
     if (!finiteState(s)) nanCount++;
+    if (s.lastImpact > 0.3f) bumps++;
     if (wrap && s.pos.x > kStripX1) s.pos.x -= (kStripX1 - kStripX0);
     if (wrap && s.pos.x < kStripX0) s.pos.x += (kStripX1 - kStripX0);
   }
@@ -190,6 +195,7 @@ int main(int argc, char** argv) {
     full.throttle = 1;
     brake.throttle = -1;
 
+    B.bumps = 0;
     // Rest: settle, then 10 s parked on the flat.
     sa::VehicleState s = place(c, 1500, kStripY, 12.55f, yawX);
     for (int i = 0; i < 120; i++) B.step(s, hd, idle);
@@ -231,7 +237,7 @@ int main(int argc, char** argv) {
     float revV = -s.speed * 3.6f;
 
     // Full-lock turn at 50 km/h: lateral acceleration once the turn has built up.
-    s = place(c, 1700, kStripY + 40, 12.55f, yawX);
+    s = place(c, 1600, kBandY0 + 2, 12.55f, yawX);
     for (int i = 0; i < 60; i++) B.step(s, hd, idle);
     guard = 0;
     while (s.speed < 50 / 3.6f && guard++ < 1200) {
@@ -259,7 +265,7 @@ int main(int argc, char** argv) {
     float latG = latN ? latSum / latN : 0;
 
     // Turning circle at 20 km/h.
-    s = place(c, 1900, kStripY + 40, 12.55f, yawX);
+    s = place(c, 1900, kBandY0 + 2, 12.55f, yawX);
     for (int i = 0; i < 60; i++) B.step(s, hd, idle);
     guard = 0;
     while (s.speed < 20 / 3.6f && guard++ < 1200) B.step(s, hd, full);
@@ -279,19 +285,21 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 60; i++) B.step(s, hd, idle);
     guard = 0;
     while (s.speed < 100 / 3.6f && guard++ < 3600) B.step(s, hd, full, true);
+    // Same speed and heading, moved into the clear band for the manoeuvre.
+    s.pos.x = 1500, s.pos.y = kBandY0 + 30;
     float yaw0 = s.angle, yawPeak = 0;
     for (int i = 0; i < 240; i++) {
       sa::VehicleInput in;
       in.throttle = cruise(s, 100 / 3.6f);
       in.steer = i < 30 ? 1.f : i < 60 ? -1.f : 0.f;
-      B.step(s, hd, in, true);
+      B.step(s, hd, in);
       yawPeak = std::max(yawPeak, std::fabs(std::remainder(s.angle - yaw0, 2 * kPi)));
     }
     float laneDeg = yawPeak * 57.2958f;
     float laneEnd = std::fabs(s.angVel.z);
 
     // Handbrake turn at 60 km/h: steer + handbrake for 1 s; yaw change.
-    s = place(c, 1600, kStripY + 40, 12.55f, yawX);
+    s = place(c, 1750, kBandY0 + 2, 12.55f, yawX);
     for (int i = 0; i < 60; i++) B.step(s, hd, idle);
     guard = 0;
     while (s.speed < 60 / 3.6f && guard++ < 2400) B.step(s, hd, full);
@@ -305,6 +313,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 60; i++) B.step(s, hd, idle);
     float hbYaw = std::fabs(std::remainder(s.angle - yawHb0, 2 * kPi)) * 57.2958f;
 
+    int openBumps = B.bumps;
     // Parked on a 12.7 degree slope (1035, -750) for 10 s.
     s = place(c, 1035, -750, 112.88f, 0.3f);
     for (int i = 0; i < 120; i++) B.step(s, hd, idle);
@@ -430,6 +439,7 @@ int main(int argc, char** argv) {
     if (rest > 1.0f || slope > 5.0f) fails++;
     if (wallSide < -0.6f) fails++;
     if (laneDeg > 25.f) fails++;
+    if (openBumps) std::printf("%-9s WARNING: %d body contacts during the open-ground tests\n", c.name.c_str(), openBumps), fails++;
   }
   std::printf("\n%-9s %7s %8s %8s %8s %8s %8s %8s %8s %8s %8s %7s %7s\n", "car", "ride", "kerbVz", "kerbAir", "kerbPit", "wallGap",
               "wallReb", "wall30", "carPen", "carDv", "otherDx", "hbTurn", "rev");
