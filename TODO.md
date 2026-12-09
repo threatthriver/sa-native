@@ -18,13 +18,18 @@ workstream runs on its own branch and is merged after its tests pass.
       handling line has the same engineAccel as the Landstalker), no air control, no damage
 - tools/vehtest.cpp: 0-100, top speed, braking, cornering, lane change, handbrake, rest/slope drift, kerb,
   drop, roll-over, wall at 50 m/s and car-vs-car checks on real map geometry
-### W2 Traffic AI (updateTraffic in src/main.mm, src/paths.*)
+### W2 Traffic AI (src/traffic.*, updateTraffic in src/main.mm, src/paths.*)
 - [x] Load the full path files: ped nodes, navi nodes (lanes, direction, traffic lights), link lengths, crossings
-- [ ] Drive in real lanes from navi nodes (lane count per direction, right-hand traffic), smooth curves
-- [ ] Speed-dependent steering (no turning on the spot), speed by road type (highway, streets)
-- [ ] Junctions: traffic lights from the navi light phases, yielding, no driving through cross traffic
-- [ ] Following distance, braking for cars/peds/player, no stacking or overlapping
-- [ ] Spawn and remove out of the player's view; density by traffic level and time of day
+- [x] Drive in real lanes from navi nodes (lane count per direction, right-hand traffic), smooth curves
+- [x] Speed-dependent steering (no turning on the spot), speed by road type (highway, streets)
+- [x] Junctions: traffic lights from the navi light phases, yielding, no driving through cross traffic
+- [x] Following distance, braking for cars/peds/player, no stacking or overlapping
+- [x] Spawn and remove out of the player's view; density by traffic level and time of day
+- [~] Drive around cars parked or abandoned in the lane: done through a free lane on the left away from junctions;
+  near junctions they still queue behind (and vanish out of view after 60 s); no abort if the way closes mid-move
+- [ ] Lane changes between junctions; U-turns at dead ends (now they stop there and vanish out of view)
+- [ ] Car models by zone and time from popcycle.dat (now cargrp CASUAL_POOR by city)
+- [ ] Occlusion-aware spawning (now: anything inside a widened view cone counts as seen)
 ### W3 Pedestrian AI (stepPed / updatePeds in src/main.mm)
 - [ ] Spawn on ped path nodes; walk along the ped network instead of random turns
 - [ ] Wait at road crossings / ped lights, then cross
