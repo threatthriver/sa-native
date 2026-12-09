@@ -31,7 +31,10 @@ Order is by visual and playable payoff. `[x]` = done and verified, `[ ]` = not s
 ## Next session (in this order)
 - [x] Enter and drive cars (`handling.cfg`)
 - [x] Moving traffic on paths (`NODES*.DAT`)
-- [ ] Peds reacting to the player (bumping, fleeing), ped-to-ped avoidance
+- [x] Peds reacting to the player: stagger or fall when run/sprinted into (then get up), flee with
+  panic gaits, panic spreads to bystanders, dive or run out of the way of a speeding car, knocked
+  down by the car; gang members stand their ground and face you; ped-to-ped avoidance (keep right)
+  and body separation; traffic brakes for peds on the road
 - [ ] Grass density and type per ground surface from `plants.dat`, plus trees and bushes from `procobj.dat`
 - [ ] Shoreline fade on water, real shadow maps
 - [ ] Ped variety: load more of the generic ped models (needed for pedestrians anyway)

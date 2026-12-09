@@ -12,6 +12,8 @@ struct PlayerInput {
   // (walk_player's own natural speed). Lets each ped move at the speed its own walk
   // clip's root-bone motion implies, so its feet never slide against the ground.
   float walkSpeedOverride = 0;
+  // Same for the run gait (fleeing peds run at their own run clip's ground speed).
+  float runSpeedOverride = 0;
 };
 
 struct Player {

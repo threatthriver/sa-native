@@ -173,6 +173,15 @@ struct Ped {
   float yaw = 0, think = 0, stuck = 0, life = 0;
   const sa::IfpAnim* walk = nullptr;
   float walkSpeed = 1.556f;  // walk's own root-bone ground speed; keeps its feet from sliding
+  // Reactions to the player: a stagger or a fall (then getting up), then running away.
+  enum State { Wander, Stagger, Down, GetUp, Flee, Face } state = Wander;
+  float stateT = 0, fleeLeft = 0;
+  const sa::IfpAnim* react = nullptr;  // the one-shot clip of Stagger / Down / GetUp
+  const sa::IfpAnim* run = nullptr;    // flee gait for this ped type
+  float runSpeed = 4.304f;             // run's own root-bone ground speed
+  sa::V3 threat;                       // where the danger came from (flee away from it)
+  bool gang = false, fellFront = false;
+  sa::V3 slide;  // shove velocity from a hit, decays over ~0.5 s
 };
 struct ParkedCar {
   int id = 0;
@@ -238,6 +247,9 @@ class Renderer {
   uint8_t pedSurf[256] = {0};
   float pedSpawnTimer = 0, carScanTimer = 0;
   bool populateNow = false;
+  // Reaction counters and the closest ped-to-ped gap seen (reported by --snapshot for testing).
+  int statStagger = 0, statFalls = 0, statFlee = 0, statDives = 0;
+  float statMinGap = 1e9f;
   bool pedsOn = true, carsOn = true;
   std::mt19937 rng{12345};
   std::unordered_map<std::string, sa::VehicleOpts> vehOpts;  // by model name; read-only after init
@@ -1510,6 +1522,276 @@ class Renderer {
     gz = zTop + (zBottom - zTop) * h.t;
     return true;
   }
+  // Flee gait per walk style: panicked sprints for most, slower runs for old and fat peds.
+  const sa::IfpAnim* runAnimFor(const std::string& g) {
+    const char* n = "sprint_panic";
+    if (g == "woman" || g == "busywoman" || g == "sexywoman" || g == "pro" || g == "shopping") n = "woman_runpanic";
+    else if (g == "oldman") n = "run_old";
+    else if (g == "fatman") n = "run_fat";
+    else if (g == "oldfatman") n = "run_fatold";
+    else if (g == "oldwoman" || g == "fatwoman") n = "woman_runfatold";
+    else if (g == "gang1" || g == "gang2") n = "run_gang1";
+    const sa::IfpAnim* a = ifp.find(n);
+    return a ? a : ifp.find("run_civi");
+  }
+  static bool pedBusy(const Ped& pd) { return pd.state == Ped::Stagger || pd.state == Ped::Down || pd.state == Ped::GetUp; }
+  // Makes a ped run away from `from` for `secs`; bystanders within 10 m may panic too.
+  void startFlee(Ped& pd, sa::V3 from, float secs, bool spread) {
+    pd.threat = from;
+    pd.fleeLeft = std::max(pd.fleeLeft, secs);
+    if (pedBusy(pd)) return;  // it runs once it is back on its feet
+    bool was = pd.state == Ped::Flee;
+    pd.state = Ped::Flee;
+    pd.stateT = 0;
+    pd.think = 0;
+    if (was) return;
+    statFlee++;
+    if (!spread) return;
+    std::uniform_real_distribution<float> U(0.f, 1.f);
+    for (auto& op : peds) {
+      Ped& o = *op;
+      if (&o == &pd || o.gang || o.state == Ped::Flee || pedBusy(o)) continue;
+      float dx = o.body.pos.x - pd.body.pos.x, dy = o.body.pos.y - pd.body.pos.y;
+      if (dx * dx + dy * dy < 100.f && U(rng) < 0.6f) startFlee(o, from, secs * (0.7f + 0.3f * U(rng)), false);
+    }
+  }
+  // A hit from `from`: a stagger, or a fall when `fall`; `slide` is the shove (m/s), `up` the lift.
+  void hitPed(Ped& pd, sa::V3 from, float sx, float sy, float up, bool fall) {
+    std::uniform_real_distribution<float> U(0.f, 1.f);
+    float ax = from.x - pd.body.pos.x, ay = from.y - pd.body.pos.y;
+    bool front = ax * std::cos(pd.body.heading) + ay * std::sin(pd.body.heading) > 0;
+    pd.slide = {sx, sy, 0};
+    if (up > 0) pd.body.vel.z = up, pd.body.grounded = false;
+    if (fall) {
+      pd.state = Ped::Down;
+      pd.fellFront = !front;
+      pd.react = ifp.find(front ? "FALL_back" : "FALL_front");
+      statFalls++;
+    } else {
+      pd.state = Ped::Stagger;
+      pd.react = ifp.find(front ? "HIT_front" : "HIT_behind");
+      statStagger++;
+    }
+    pd.stateT = 0;
+    pd.threat = from;
+    pd.fleeLeft = pd.gang ? 0.f : 6.f + 3.f * U(rng);
+    if (!pd.gang)
+      for (auto& op : peds)
+        if (op.get() != &pd && !op->gang && !pedBusy(*op)) {
+          float dx = op->body.pos.x - pd.body.pos.x, dy = op->body.pos.y - pd.body.pos.y;
+          if (dx * dx + dy * dy < 64.f && U(rng) < 0.5f) startFlee(*op, from, 5.f + 3.f * U(rng), false);
+        }
+  }
+  // Player-caused events: running or sprinting into peds, and driving at or into them.
+  void reactToPlayer() {
+    std::uniform_real_distribution<float> U(0.f, 1.f);
+    if (driving) {
+      const sa::VehicleState& c = activeCar;
+      float sp = std::fabs(c.speed), dir = c.speed >= 0 ? 1.f : -1.f;
+      float fx = -std::sin(c.angle), fy = std::cos(c.angle), rx = fy, ry = -fx;  // forward, right
+      for (auto& pp : peds) {
+        Ped& pd = *pp;
+        float dx = pd.body.pos.x - c.pos.x, dy = pd.body.pos.y - c.pos.y;
+        if (dx * dx + dy * dy > 900.f || std::fabs(pd.body.pos.z - c.pos.z) > 3.f) continue;
+        float lx = dx * rx + dy * ry, ly = dx * fx + dy * fy;
+        if (std::fabs(lx) < c.halfW + 0.45f && std::fabs(ly) < c.halfL + 0.45f) {
+          if (sp > 3.f && pd.state != Ped::Down && pd.state != Ped::GetUp) {
+            float side = lx >= 0 ? 1.f : -1.f;
+            hitPed(pd, c.pos, fx * dir * sp * 0.75f + rx * side * 1.5f, fy * dir * sp * 0.75f + ry * side * 1.5f,
+                   std::min(1.5f + sp * 0.2f, 6.f), true);
+          }
+          continue;
+        }
+        if (sp < 6.f || pedBusy(pd)) continue;
+        float ahead = ly * dir - c.halfL;  // distance in front of the bumper along the travel direction
+        if (ahead <= 0 || ahead > sp * 1.5f + 3.f || std::fabs(lx) > c.halfW + 1.3f) continue;
+        float side = std::fabs(lx) > 0.2f ? (lx > 0 ? 1.f : -1.f) : (U(rng) < 0.5f ? 1.f : -1.f);
+        if (ahead < sp * 0.45f) {  // too close to run: dive out of the way
+          pd.state = Ped::Down;
+          pd.react = ifp.find("EV_dive");
+          pd.fellFront = true;
+          pd.stateT = 0;
+          pd.body.heading = std::atan2(ry * side, rx * side);
+          pd.slide = {rx * side * 5.f, ry * side * 5.f, 0};
+          pd.threat = c.pos;
+          pd.fleeLeft = pd.gang ? 0.f : 5.f;
+          statDives++;
+        } else if (pd.state != Ped::Flee) {
+          // Threat on the car's line beside the ped, so it runs sideways out of the lane.
+          sa::V3 t{pd.body.pos.x - rx * side * 4.f, pd.body.pos.y - ry * side * 4.f, pd.body.pos.z};
+          startFlee(pd, t, 3.f + 2.f * U(rng), !pd.gang);
+        }
+      }
+      return;
+    }
+    float psp = player.speed2d;
+    for (auto& pp : peds) {
+      Ped& pd = *pp;
+      float dx = pd.body.pos.x - player.pos.x, dy = pd.body.pos.y - player.pos.y;
+      float d2 = dx * dx + dy * dy;
+      if (d2 > 0.8f * 0.8f || std::fabs(pd.body.pos.z - player.pos.z) > 1.3f || pedBusy(pd)) continue;
+      float d = std::max(std::sqrt(d2), 1e-3f), nx = dx / d, ny = dy / d;
+      float approach = player.vel.x * nx + player.vel.y * ny;
+      if (approach > 3.2f) {
+        bool fall = psp > 7.5f && U(rng) < 0.55f;
+        float k = fall ? 3.5f : 2.4f;
+        hitPed(pd, player.pos, nx * k, ny * k, fall ? 1.2f : 0.f, fall);
+      } else if (approach > 0.4f && pd.state == Ped::Wander) {
+        pd.state = Ped::Face;  // walked into: stop and look at the player
+        pd.stateT = 0;
+      }
+    }
+  }
+  // Steering offset (radians) away from people within 2.5 m ahead; keeps right when head-on.
+  float avoidOffset(const Ped& pd, float yaw) const {
+    float fx = std::cos(yaw), fy = std::sin(yaw), off = 0;
+    auto avoid = [&](float ox, float oy) {
+      float dx = ox - pd.body.pos.x, dy = oy - pd.body.pos.y;
+      float fwd = dx * fx + dy * fy;
+      if (fwd <= 0.05f || fwd > 2.5f) return;
+      float lat = -dx * fy + dy * fx;  // + = to the left
+      if (std::fabs(lat) > 0.9f) return;
+      off += (lat > 0.05f ? -1.f : lat < -0.05f ? 1.f : -1.f) * (1.f - fwd / 2.5f) * 0.9f;
+    };
+    for (auto& op : peds)
+      if (op.get() != &pd) avoid(op->body.pos.x, op->body.pos.y);
+    if (!driving) avoid(player.pos.x, player.pos.y);
+    return std::clamp(off, -1.2f, 1.2f);
+  }
+  // Is the ground 1.6 m along `yaw` walkable (no wall, no drop)? `paveOnly` keeps wanderers on pavement.
+  bool pathClear(const sa::V3& pos, float yaw, bool paveOnly) {
+    float ax = pos.x + std::cos(yaw) * 1.6f, ay = pos.y + std::sin(yaw) * 1.6f;
+    sa::Hit g;
+    float gz;
+    if (!groundAt(ax, ay, pos.z + 1.2f, pos.z - 1.5f, g, gz) || std::fabs(gz - pos.z) > 0.7f || g.normal.z < 0.7f) return false;
+    if (paveOnly && !pedSurf[g.material]) return false;
+    return !collision.raycast({pos.x, pos.y, pos.z + 1.0f}, {ax, ay, pos.z + 1.0f}).hit;
+  }
+  void stepPed(Ped& pd, float dt) {
+    std::uniform_real_distribution<float> turn(1.4f, 3.1f);
+    pd.life += dt;
+    pd.think -= dt;
+    pd.stateT += dt;
+    sa::V3 pos = pd.body.pos;
+    sa::PlayerInput in;
+    in.walk = true;
+    in.walkSpeedOverride = pd.walkSpeed;
+    in.runSpeedOverride = pd.runSpeed;
+    in.camYaw = pd.body.heading;
+    auto recover = [&] {
+      pd.react = nullptr;
+      pd.stateT = 0;
+      if (pd.fleeLeft > 0 && !pd.gang) pd.state = Ped::Flee, pd.think = 0;
+      else pd.state = pd.gang ? Ped::Face : Ped::Wander, pd.yaw = pd.body.heading;
+    };
+    float dur = pd.react ? pd.react->duration : 0.6f;
+    switch (pd.state) {
+      case Ped::Stagger:
+        if (pd.stateT >= dur * 0.9f) recover();
+        break;
+      case Ped::Down:
+        if (pd.stateT >= dur + 1.2f && pd.body.grounded) {
+          pd.state = Ped::GetUp;
+          pd.react = ifp.find(pd.fellFront ? "getup_front" : "getup");
+          pd.stateT = 0;
+        }
+        break;
+      case Ped::GetUp:
+        if (pd.stateT >= dur) recover();
+        break;
+      case Ped::Face: {
+        float px = (driving ? activeCar.pos.x : player.pos.x) - pos.x, py = (driving ? activeCar.pos.y : player.pos.y) - pos.y;
+        float diff = std::remainder(std::atan2(py, px) - pd.body.heading, 6.2831853f);
+        pd.body.heading += std::clamp(diff, -6.f * dt, 6.f * dt);
+        if (pd.stateT > (pd.gang ? 3.f : 1.5f)) pd.state = Ped::Wander, pd.yaw = pd.body.heading;
+        break;
+      }
+      case Ped::Flee: {
+        pd.fleeLeft -= dt;
+        if (pd.fleeLeft <= 0) {
+          pd.state = Ped::Wander;
+          pd.yaw = pd.body.heading;
+          break;
+        }
+        if (pd.think <= 0) {
+          pd.think = 0.25f;
+          float away = std::atan2(pos.y - pd.threat.y, pos.x - pd.threat.x);
+          static const float tries[] = {0.f, 0.6f, -0.6f, 1.2f, -1.2f, 1.8f, -1.8f};
+          pd.yaw = away + 2.4f;  // cornered: turn along the wall
+          for (float t : tries)
+            if (pathClear(pos, away + t, false)) {
+              pd.yaw = away + t;
+              break;
+            }
+        }
+        in.walk = false;
+        in.forward = 1;
+        in.camYaw = pd.yaw + avoidOffset(pd, pd.yaw) * 0.5f;
+        break;
+      }
+      case Ped::Wander: {
+        if (pd.think <= 0) {
+          pd.think = 0.3f;
+          // Stay on pavement; a ped that ended up elsewhere (after fleeing) may cross anything walkable.
+          sa::Hit under;
+          float uz;
+          bool onPave = groundAt(pos.x, pos.y, pos.z + 0.5f, pos.z - 1.0f, under, uz) && pedSurf[under.material];
+          if (!pathClear(pos, pd.yaw, onPave) || pd.stuck > 0.8f) {
+            pd.yaw += (rng() & 1 ? 1.f : -1.f) * turn(rng);
+            pd.stuck = 0;
+          }
+        }
+        in.forward = 1;
+        in.camYaw = pd.yaw + avoidOffset(pd, pd.yaw);
+        break;
+      }
+    }
+    if (pd.slide.x != 0 || pd.slide.y != 0) {  // shove from a hit, fading out
+      pd.body.pos.x += pd.slide.x * dt, pd.body.pos.y += pd.slide.y * dt;
+      float k = std::exp(-4.f * dt);
+      pd.slide.x *= k, pd.slide.y *= k;
+      if (pd.slide.x * pd.slide.x + pd.slide.y * pd.slide.y < 0.01f) pd.slide = {0, 0, 0};
+    }
+    pd.body.update(collision, in, dt);
+    pushOutOfCars(pd.body.pos, 0.35f);
+    pd.stuck = pd.body.speed2d < 0.3f && in.forward > 0 ? pd.stuck + dt : 0;
+    if (pedBusy(pd) && pd.react) {
+      animateInstance(pd.ch, pd.react, 0.08f, false, 1.f, dt);
+    } else if (pd.state == Ped::Flee && pd.body.speed2d > 0.8f) {
+      float sp = std::clamp(pd.body.speed2d / pd.runSpeed, 0.6f, 1.4f);
+      animateInstance(pd.ch, pd.run, 0.15f, true, sp, dt);
+    } else if (pd.body.speed2d < 0.2f || pd.state == Ped::Face) {
+      animateInstance(pd.ch, ifp.find("idle_stance"), 0.25f, true, 1.f, dt);
+    } else {
+      // pd.walkSpeed is this ped's own walk clip's natural ground speed, so at the ped's
+      // target speed this ratio is ~1.0 and the stride matches the ground exactly.
+      float sp = std::clamp(pd.body.speed2d / pd.walkSpeed, 0.6f, 1.4f);
+      animateInstance(pd.ch, pd.walk, 0.25f, true, sp, dt);
+    }
+  }
+  // Keeps bodies apart: peds push each other evenly; the player on foot moves less than a ped.
+  void separatePeds() {
+    const float minD = 0.7f;
+    auto sep = [&](sa::V3& a, sa::V3& b, float wa) {
+      float dx = b.x - a.x, dy = b.y - a.y, d2 = dx * dx + dy * dy;
+      if (d2 >= minD * minD || std::fabs(a.z - b.z) > 1.5f) return;
+      float d = std::sqrt(d2);
+      if (d < 1e-4f) dx = 1, dy = 0, d = 1e-4f;
+      else dx /= d, dy /= d;
+      float push = minD - d;
+      a.x -= dx * push * wa, a.y -= dy * push * wa;
+      b.x += dx * push * (1 - wa), b.y += dy * push * (1 - wa);
+    };
+    for (size_t i = 0; i < peds.size(); i++) {
+      for (size_t j = i + 1; j < peds.size(); j++) sep(peds[i]->body.pos, peds[j]->body.pos, 0.5f);
+      if (!driving) sep(player.pos, peds[i]->body.pos, 0.3f);
+    }
+    for (size_t i = 0; i < peds.size(); i++)
+      for (size_t j = i + 1; j < peds.size(); j++) {
+        const sa::V3 &a = peds[i]->body.pos, &b = peds[j]->body.pos;
+        if (std::fabs(a.z - b.z) < 1.5f) statMinGap = std::min(statMinGap, std::hypot(a.x - b.x, a.y - b.y));
+      }
+  }
   void updatePeds(float dt) {
     // Despawn far peds.
     for (size_t i = 0; i < peds.size();) {
@@ -1552,47 +1834,16 @@ class Renderer {
       pd->walk = walkAnimFor(t->animGroup);
       float ns = sa::naturalSpeed(pd->walk);
       if (ns > 0.1f) pd->walkSpeed = ns;  // else keep the walk_player fallback above
+      pd->run = runAnimFor(t->animGroup);
+      float rs = sa::naturalSpeed(pd->run);
+      if (rs > 0.5f) pd->runSpeed = rs;
+      pd->gang = pop.peds[pop.pedByName[model]].pedType.rfind("GANG", 0) == 0;
       peds.push_back(std::move(pd));
       pedSpawnTimer = 0.35f;
     }
-    std::uniform_real_distribution<float> turn(1.4f, 3.1f);
-    for (auto& pp : peds) {
-      Ped& pd = *pp;
-      pd.life += dt;
-      pd.think -= dt;
-      sa::V3 pos = pd.body.pos;
-      if (pd.think <= 0) {
-        pd.think = 0.3f;
-        // Look 1.6 m ahead: keep walking only on pavement, without walls or drops.
-        float ax = pos.x + std::cos(pd.yaw) * 1.6f, ay = pos.y + std::sin(pd.yaw) * 1.6f;
-        sa::Hit g;
-        float gz;
-        bool ok = groundAt(ax, ay, pos.z + 1.2f, pos.z - 1.5f, g, gz) && pedSurf[g.material] && std::fabs(gz - pos.z) < 0.7f;
-        if (ok) {
-          sa::Hit wall = collision.raycast({pos.x, pos.y, pos.z + 1.0f}, {ax, ay, pos.z + 1.0f});
-          ok = !wall.hit;
-        }
-        float px = player.pos.x - pos.x, py = player.pos.y - pos.y;
-        if (px * px + py * py < 2.2f && (px * std::cos(pd.yaw) + py * std::sin(pd.yaw)) > 0) ok = false;
-        if (!ok || pd.stuck > 0.8f) {
-          pd.yaw += (rng() & 1 ? 1.f : -1.f) * turn(rng);
-          pd.stuck = 0;
-        }
-      }
-      sa::PlayerInput in;
-      in.camYaw = pd.yaw;
-      in.forward = 1;
-      in.walk = true;
-      in.walkSpeedOverride = pd.walkSpeed;
-      pd.body.update(collision, in, dt);
-      pushOutOfCars(pd.body.pos, 0.35f);
-      pd.stuck = pd.body.speed2d < 0.3f ? pd.stuck + dt : 0;
-      // pd.walkSpeed is this ped's own walk clip's natural ground speed, so at the ped's
-      // target speed this ratio is ~1.0 and the stride matches the ground exactly.
-      float sp = std::clamp(pd.body.speed2d / pd.walkSpeed, 0.6f, 1.4f);
-      if (pd.body.speed2d < 0.2f) animateInstance(pd.ch, ifp.find("idle_stance"), 0.25f, true, 1.f, dt);
-      else animateInstance(pd.ch, pd.walk, 0.25f, true, sp, dt);
-    }
+    reactToPlayer();
+    for (auto& pp : peds) stepPed(*pp, dt);
+    separatePeds();
     populateNow = false;
   }
   // Parked cars from the map's car generators (random models from cargrp.dat where the map says -1).
@@ -1788,6 +2039,10 @@ class Renderer {
       for (auto& kv : parked) {
         if (blocked) break;
         checkAhead(kv.second.pos[0], kv.second.pos[1], 9.f);
+      }
+      for (auto& pp : peds) {  // people on the road (fleeing, or crossing after a scare)
+        if (blocked) break;
+        checkAhead(pp->body.pos.x, pp->body.pos.y, 8.f);
       }
       float wantSpeed = blocked ? 0.f : tc.targetSpeed * (std::fabs(diff) > 0.5f ? 0.55f : 1.0f);
       float accel = wantSpeed > tc.speed ? 6.0f : 14.0f;
@@ -2718,6 +2973,7 @@ static bool writePng(const std::string& path, const uint8_t* bgra, int w, int h)
 static float gSnapFwd = 0, gSnapStrafe = 0;
 static int gSnapSteps = 120;
 static bool gSnapSprint = false, gSnapWalk = false;
+static bool gSnapCrowd = false, gSnapDrive = false;  // test hooks: peds lined up ahead; start in a car at full throttle
 static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
   MTLTextureDescriptor* cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                 width:w
@@ -2741,7 +2997,40 @@ static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
     for (int i = 0; i < gSnapSteps; i++) {
       idle.camYaw = r.cam.yaw;
       if (i >= 120) idle.forward = gSnapFwd, idle.strafe = gSnapStrafe, idle.sprint = gSnapSprint, idle.walk = gSnapWalk;
-      stepGame(r, idle, 1 / 60.f);
+      if (i == 120 && gSnapDrive) {
+        for (auto& kv : r.parked) {
+          auto it = r.models.find(kv.second.id);
+          if (it == r.models.end() || it->second.state != 1) continue;
+          const GpuModel& gm = it->second;
+          r.activeCar = sa::VehicleState();
+          r.activeCar.defId = kv.second.id;
+          r.activeCar.pos = r.player.pos;
+          r.activeCar.angle = r.cam.yaw - 1.5707963f;
+          r.activeCar.minZ = gm.minZ;
+          r.activeCar.halfW = std::max(0.6f, 0.5f * (gm.bmax[0] - gm.bmin[0]));
+          r.activeCar.halfL = std::max(1.2f, 0.5f * (gm.bmax[1] - gm.bmin[1]));
+          r.activeCar.grounded = true;
+          r.driving = true;
+          break;
+        }
+      }
+      if (i == 120 && gSnapCrowd) {  // line peds up on the player's path, facing him
+        float fx = std::cos(r.cam.yaw), fy = std::sin(r.cam.yaw), d0 = gSnapDrive ? 14.f : 4.f;
+        for (size_t k = 0; k < r.peds.size() && k < 4; k++) {
+          Ped& pd = *r.peds[k];
+          float d = d0 + 4.f * k, x = r.player.pos.x + fx * d + (k & 1 ? 0.3f : -0.3f), y = r.player.pos.y + fy * d;
+          sa::Hit h;
+          float gz;
+          if (!r.groundAt(x, y, r.player.pos.z + 5.f, r.player.pos.z - 5.f, h, gz)) continue;
+          pd.body.pos = {x, y, gz + 0.05f};
+          pd.body.vel = {0, 0, 0};
+          pd.yaw = pd.body.heading = r.cam.yaw + 3.14159265f;
+          pd.state = Ped::Wander;
+        }
+      }
+      sa::VehicleInput full;
+      full.throttle = 1;
+      stepGame(r, idle, 1 / 60.f, r.driving && gSnapDrive ? &full : nullptr);
       if (i == 1) {  // load the parked and traffic cars' models before the peds start walking about
         for (auto& kv : r.parked) r.loadModel(kv.second.id);
         for (auto& tc : r.traffic) r.loadModel(tc.car.id);
@@ -2777,6 +3066,8 @@ static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
     for (auto& kv : r.parked) cars += kv.second.placed;
     std::fprintf(stderr, "population: %zu peds, %d parked cars, %zu traffic cars, player %s, zone \"%s\"\n", r.peds.size(), cars,
                  r.traffic.size(), r.playerIsCJ ? "CJ" : "fam1", r.zoneText.c_str());
+    std::fprintf(stderr, "ped reactions: %d staggers, %d falls, %d dives, %d fleeing starts, closest ped gap %.2f m\n",
+                 r.statStagger, r.statFalls, r.statDives, r.statFlee, r.statMinGap > 1e8f ? -1.f : r.statMinGap);
   }
   std::fprintf(stderr, "snapshot %s: %d instances, %d draws, %d models loaded (%.0f ms load, %.1f ms frame)\n",
                ok ? "saved" : "FAILED", r.lastVisible, r.lastDraws, r.loadedModels, loadMs, frameMs);
@@ -3140,6 +3431,8 @@ int main(int argc, const char** argv) {
       else if (a == "--input" && i + 2 < argc) gSnapFwd = (float)std::atof(argv[++i]), gSnapStrafe = (float)std::atof(argv[++i]);
       else if (a == "--steps" && i + 1 < argc) gSnapSteps = std::atoi(argv[++i]);
       else if (a == "--sprint") gSnapSprint = true;
+      else if (a == "--crowd") gSnapCrowd = true;
+      else if (a == "--drivetest") gSnapDrive = true;
       else if (a == "--walkslow") gSnapWalk = true;
       else if (a == "--player" && i + 2 < argc) playerX = (float)std::atof(argv[++i]), playerY = (float)std::atof(argv[++i]), playerSet = true;
       else if (a == "--yaw" && i + 1 < argc) yawArg = (float)std::atof(argv[++i]), yawSet = true;
