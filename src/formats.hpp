@@ -63,6 +63,18 @@ struct SubMesh {
   uint8_t color[4] = {255, 255, 255, 255};
 };
 
+// One copy of a vehicle's wheel: its own run of subs whose vertices are relative to the wheel's
+// dummy (already scaled, rotated by the dummy's frames and turned around for the left side).
+// Rest pose = translate(pivot); the axle is local X.
+struct WheelPart {
+  uint8_t slot = 0;    // 0 front-left, 1 front-right, 2 rear-left, 3 rear-right (middle axles use 2/3)
+  bool front = false;  // steered (wheel_lf / wheel_rf)
+  bool left = false;
+  float pivot[3] = {0, 0, 0};  // dummy position in model space
+  float radius = 0.35f;        // rolling radius (m)
+  uint32_t firstSub = 0, subCount = 0;
+  uint32_t firstVert = 0, vertCount = 0;
+};
 struct ModelData {
   std::vector<Vertex> verts;
   std::vector<uint32_t> indices;
@@ -71,6 +83,7 @@ struct ModelData {
   float center[3] = {0, 0, 0};
   float radius = 0;
   float mn[3] = {0, 0, 0}, mx[3] = {0, 0, 0};
+  std::vector<WheelPart> wheels;  // vehicles only; bounds above include the wheels at rest
 };
 
 // Skeleton and per-vertex skin weights for animated characters (RenderWare HAnim + Skin plugins).
@@ -92,7 +105,7 @@ struct SkinData {
 // applyFrames: bake each atomic's frame hierarchy into its vertices (needed for some peds, not map objects).
 // skin: when non-null, also returns the skeleton and weights (use with applyFrames = false).
 // veh: when non-null, the model is a vehicle: frames are applied and the single wheel is copied to every
-// wheel_??_dummy, scaled to the diameters from vehicles.ide.
+// wheel_??_dummy, scaled to the diameters from vehicles.ide (one WheelPart per copy, see above).
 struct VehicleOpts {
   float wheelScaleF = 0.7f, wheelScaleR = 0.7f;
 };
