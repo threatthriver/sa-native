@@ -527,16 +527,23 @@ class Renderer {
     white = [device newTextureWithDescriptor:wd];
     uint32_t px = 0xFFFFFFFF;
     [white replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&px bytesPerRow:4];
+    bootMark(1);  // loading screen progress (see bootProgress)
 
     if (!world.load(dataDir, err)) return false;
+    bootMark(2);
     buildWater();
     collision.build(world);
     if (!atmosphere.load(sa::resolvePath(dataDir, "data/timecyc.dat"))) std::fprintf(stderr, "warning: timecyc.dat\n");
+    bootMark(3);
     initPopulation(dataDir);
+    bootMark(4);
     initGrass(dataDir);
     initProcObjs(dataDir);
+    bootMark(5);
     initCharacter(dataDir);
+    bootMark(6);
     initHud(dataDir);
+    bootMark(7);
     return true;
   }
 
@@ -959,8 +966,8 @@ class Renderer {
     }
     list.clear();
     loadLooseTxd("models/txd/loadscs.txd", list);
-    for (auto& t : list)
-      if (t.name == "title_pc_us") feTex[t.name] = makeTexture(t);
+    for (auto& t : list)  // title_pc_us and the loading screen pictures loadsc1..14 (loadsc0 is the PS2 legal screen)
+      if (t.name == "title_pc_us" || (t.name.rfind("loadsc", 0) == 0 && t.name != "loadsc0")) feTex[t.name] = makeTexture(t);
     // Radar atlas: radar00..radar143, 12 x 12 tiles of 128 px, row 0 at the north edge.
     MTLTextureDescriptor* rd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                   width:1536
@@ -1225,12 +1232,17 @@ class Renderer {
         break;
       }
       case Page::Controls:
-        it = {{"W A S D", "MOVE", false},      {"MOUSE", "LOOK", false},          {"SHIFT", "SPRINT", false},
-              {"OPTION", "WALK", false},       {"SPACE", "JUMP", false},          {"F", "ENTER / EXIT CAR", false},
-              {"H", "HORN", false},            {"R / WHEEL", "RADIO STATION", false},
-              {"0", "FREE CAMERA", false},
-              {"1 - 5", "TELEPORT", false},    {", .", "TIME OF DAY", false},     {"ESC", "PAUSE MENU", false},
-              {gxt("FEDS_TB", "Back")}};
+        // Game controls first; the debug toggles sit on F5-F10 / Control+key so they never shadow a game key.
+        it = {{"W A S D", "MOVE / DRIVE", false},      {"MOUSE", "LOOK", false},
+              {"SHIFT", "SPRINT", false},              {"OPTION", "WALK", false},
+              {"SPACE", "JUMP / HANDBRAKE", false},    {"F / ENTER", "ENTER / EXIT CAR", false},
+              {"H", "HORN", false},                    {"R / WHEEL", "RADIO STATION", false},
+              {"ESC", "PAUSE MENU", false},            {"DEBUG KEYS", "", false},
+              {"F5 / CTRL+H", "HUD ON / OFF", false},  {"F6 / CTRL+G", "GRASS ON / OFF", false},
+              {"F7 / CTRL+P", "PEDESTRIANS ON / OFF", false}, {"F8 / CTRL+V", "PARKED CARS ON / OFF", false},
+              {"F9 / CTRL+T", "FREEZE CLOCK", false},  {"F10 / CTRL+0", "FREE CAMERA", false},
+              {"CTRL+1 - 5", "TELEPORT", false},       {"CTRL+BRACKETS", "DRAW DISTANCE", false},
+              {"CTRL+, .", "TIME OF DAY", false},      {gxt("FEDS_TB", "Back")}};
         break;
       case Page::ConfirmQuit:
       case Page::ConfirmNew:
@@ -1401,7 +1413,7 @@ class Renderer {
     populateNow = true;
     gameStarted = true;
     zoneLabel.clear();
-    resumeGame();
+    beginLoading();  // loading screen until the start area has streamed in, then resumeGame()
   }
   void activate(int i) {
     auto items = menuItems();
@@ -1564,8 +1576,10 @@ class Renderer {
   void tickMenu(float dt) {
     menuTime += dt;
     pageTime += dt;
-    if (page == Page::Title && pageTime > 4.0f) page = Page::Main, pageTime = 0;
+    if (page == Page::Title && pageTime > kTitleSecs) page = Page::Main, pageTime = 0;
   }
+  // Title (copyright) screen: like the original's 50-frame fade in, 200-frame hold, 50-frame fade out at 60 Hz.
+  static constexpr float kTitleSecs = 5.0f, kTitleFade = 0.8f;
   // Memoryless R32Float target holding camera distance of opaque pixels; water
   // reads it in-tile for the shoreline fade. Every pass using the shared
   // pipelines needs it attached because the pipelines declare it.
@@ -1669,6 +1683,17 @@ class Renderer {
       draw(hudTextPso, txt[0], fontTex[0]);
       draw(hudTextPso, txt[1], fontTex[1]);
     };
+    // The game's mouse pointer (fronten_pc.txd). mouseX < 0 while the mouse is outside the view; the
+    // macOS cursor is hidden over the view while a menu is up (syncCursor), so this is the only pointer.
+    auto drawPointer = [&] {
+      if (mouseX < 0) return;
+      if (id<MTLTexture> m = feTex["mouse"]) {
+        const float c[4] = {1, 1, 1, 1};
+        std::vector<HV> p;
+        quad(p, mouseX, mouseY, mouseX + 16.f * S, mouseY + 16.f * S, 0, 0, 1, 1, c);
+        draw(hudImgPso, p, m);
+      }
+    };
     [enc setDepthStencilState:depthOff];
     [enc setCullMode:MTLCullModeNone];
     std::vector<HV> img, solid;
@@ -1676,7 +1701,7 @@ class Renderer {
     itemRects.clear();
     // ---- title screen ----
     if (page == Page::Title) {
-      float a = std::min(1.f, std::min(pageTime * 1.5f, (4.0f - pageTime) * 1.5f));
+      float a = std::min(1.f, std::min(pageTime, kTitleSecs - pageTime) / kTitleFade);
       const float c[4] = {1, 1, 1, std::max(0.f, a)};
       float side = std::min(W, H * 4.f / 3.f), hh = side * 0.75f;  // the art is authored for a 4:3 screen
       quad(img, (W - side) / 2, (H - hh) / 2, (W + side) / 2, (H + hh) / 2, 0, 0, 1, 1, c);
@@ -1738,6 +1763,7 @@ class Renderer {
       outlined(2, "+ -  ZOOM    ARROWS  MOVE    ESC  BACK", W - 32.f * S - textWidth(2, "+ -  ZOOM    ARROWS  MOVE    ESC  BACK", 0.45f),
                H - 30.f * S, 0.45f, 0.9f, dim, 0.8f);
       flushText();
+      drawPointer();
       return;
     }
     // ---- header and items ----
@@ -1767,14 +1793,16 @@ class Renderer {
     }
     float rowH = (page == Page::Main ? 34.f : 27.f) * S;
     float sx = page == Page::Main ? 0.95f : 0.7f, sy = sx * 2.f;
+    if (page == Page::Controls) y = 78.f * S, rowH = 16.5f * S, sx = 0.44f, sy = 0.8f;  // 20 rows: compact list
     for (size_t i = 0; i < items.size(); i++) {
       const Item& it = items[i];
       bool on = (int)i == sel && it.enabled;
       const float* col = !it.enabled && page != Page::Controls ? off : on ? white : dim;
       if (page == Page::Controls && !it.enabled) col = dim;
       float x = page == Page::Main ? (W - textWidth(2, it.label, sx)) / 2 : 48.f * S;
+      if (page == Page::Controls && it.value.empty() && !it.enabled) col = gold;  // section header
       outlined(2, it.label, x, y, sx, sy, col, 1.f);
-      if (!it.value.empty()) outlined(2, it.value, 300.f * S, y, sx, sy, on ? gold : col, 1.f);
+      if (!it.value.empty()) outlined(2, it.value, (page == Page::Controls ? 210.f : 300.f) * S, y, sx, sy, on ? gold : col, 1.f);
       if (it.slider >= 0) {
         for (int k = 0; k < 10; k++) {
           const float lit[4] = {0.83f, 0.70f, 0.42f, fadeIn}, unlit[4] = {0.2f, 0.22f, 0.25f, fadeIn};
@@ -1789,13 +1817,94 @@ class Renderer {
     std::string help = page == Page::Main ? "ENTER  SELECT      ESC  BACK" : "ENTER  SELECT      ARROWS  CHANGE      ESC  BACK";
     outlined(2, help, W - 32.f * S - textWidth(2, help, 0.45f), H - 30.f * S, 0.45f, 0.9f, dim, 0.8f);
     flushText();
-    // Mouse pointer from fronten_pc.txd.
-    if (mouseX >= 0)
-      if (id<MTLTexture> m = feTex["mouse"]) {
-        const float c[4] = {1, 1, 1, 1};
-        quad(img, mouseX, mouseY, mouseX + 16.f * S, mouseY + 16.f * S, 0, 0, 1, 1, c);
-        draw(hudImgPso, img, m);
-      }
+    drawPointer();
+  }
+  // ---- loading screens ----
+  // Start-up: init() runs on a loader thread while the window already shows the loading screen. The
+  // stages report here; until the loader has finished, these atomics are all the main thread reads.
+  static constexpr int kBootStages = 8;  // audio, pipelines, world, collision, population, vegetation, character, HUD
+  std::atomic<int> bootStage{0};
+  std::atomic<int64_t> bootStageUs{0};
+  double bootStageMs[kBootStages] = {0};
+  static int64_t nowUs() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+  }
+  void bootBegin() { bootStage = 0, bootStageUs = nowUs(); }
+  void bootMark(int stage) {  // stage `stage` has just finished
+    if (stage < 0 || stage >= kBootStages) return;
+    int64_t t = nowUs();
+    bootStageMs[stage] = (t - bootStageUs.load()) / 1000.0;
+    bootStageUs = t;
+    bootStage = std::max(bootStage.load(), stage + 1);
+  }
+  // 0..1 for the progress bar: finished stages count with their usual share of the start-up time (measured
+  // on an M1 with a warm file cache), the running stage by its elapsed time, so the bar moves smoothly.
+  float bootProgress() const {
+    static const float kMs[kBootStages] = {300, 250, 150, 270, 25, 8, 25, 110};
+    float total = 0, done = 0;
+    for (float m : kMs) total += m;
+    int s = std::min(bootStage.load(), kBootStages);
+    for (int i = 0; i < s; i++) done += kMs[i];
+    if (s < kBootStages) done += kMs[s] * (float)std::min(0.9, (nowUs() - bootStageUs.load()) / 1000.0 / kMs[s]);
+    return done / total;
+  }
+  std::string bootReport() const {
+    static const char* names[kBootStages] = {"audio", "pipelines", "world", "collision", "population", "vegetation", "character", "hud"};
+    std::string s;
+    double sum = 0;
+    char b[64];
+    for (int i = 0; i < kBootStages; i++) {
+      std::snprintf(b, sizeof b, "%s%s %.0f", i ? ", " : "", names[i], bootStageMs[i]);
+      s += b, sum += bootStageMs[i];
+    }
+    std::snprintf(b, sizeof b, " ms (total %.0f ms)", sum);
+    return s + b;
+  }
+  // New Game / Load Game: the loading screen stays up until everything around the start position has
+  // streamed in (map models, LOD children, peds, parked and traffic cars, grass, procedural objects),
+  // at least kLoadMin seconds, then it fades to black and the game fades in. Driven by tickLoading().
+  bool loading = false;
+  int loadStep = 0, loadBase = 0, loadLeft = 0;
+  float loadT = 0, loadBar = 0, loadOut = 0, gameFade = 0;
+  std::string loadPic = "loadsc1";
+  static constexpr float kLoadMin = 1.75f, kLoadFadeIn = 0.3f, kLoadOut = 0.45f, kGameFadeIn = 0.8f, kLoadMax = 20.f;
+  void beginLoading() {
+    loading = true;
+    inMenu = false;
+    loadStep = 0, loadBase = loadedModels, loadLeft = 0;
+    loadT = loadBar = loadOut = gameFade = 0;
+    static std::mt19937 pick{std::random_device{}()};  // own generator: the game's rng stays deterministic
+    loadPic = "loadsc" + std::to_string(1 + (int)(pick() % 14));
+  }
+  // One streaming pass with the same requests as a frame of encode(), without drawing. True when nothing
+  // in view is missing and no load was in flight.
+  bool streamAround(float aspect) {
+    int flying = inFlight;
+    std::vector<Visible> vis;
+    std::vector<std::pair<float, int>> pending;
+    cull(aspect, vis, pending);
+    auto queueCar = [&](int id, const float* pos) {
+      GpuModel& gm = models[id];
+      if (gm.state != 0 || gm.requestedFrame == frameNo) return;
+      gm.requestedFrame = frameNo;
+      float dx = pos[0] - cam.pos[0], dy = pos[1] - cam.pos[1];
+      pending.push_back({std::sqrt(dx * dx + dy * dy), id});
+    };
+    for (auto& kv : parked) queueCar(kv.second.id, kv.second.pos);
+    for (auto& tc : traffic) queueCar(tc.car.id, tc.car.pos);
+    std::sort(pending.begin(), pending.end());
+    bool idle = pending.empty() && flying == 0;
+    if (async) pumpStreaming(pending);
+    else loadPending(pending, 0);
+    loadLeft = (int)pending.size() + inFlight;
+    return idle;
+  }
+  void flushMips(id<MTLCommandBuffer> cb) {
+    if (needMips.empty()) return;
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    for (auto& t : needMips) [bl generateMipmapsForTexture:t];
+    [bl endEncoding];
+    needMips.clear();
   }
   // ---- characters ----
   // CJ's default outfit, as in a new game: head (face + hair), white vest, hands, blue jeans, black sneakers.
@@ -4065,6 +4174,47 @@ static void stepGame(Renderer& r, const sa::PlayerInput& in, float dt, const sa:
   followCamera(r);
 }
 
+// New Game / Load Game loading screen, one call per frame while r.loading. The game itself is frozen:
+// frame 0 only shows the picture, frame 1 places the camera and fills the start area (peds, cars,
+// procedural objects, all grass), then every frame runs one streaming pass until nothing is missing.
+static void tickLoading(Renderer& r, float dt, float aspect) {
+  if (!r.loading) return;
+  r.loadT += dt;
+  if (r.loadStep == 0) {
+    r.loadStep = 1;
+    return;
+  }
+  if (r.loadStep == 1) {
+    followCamera(r);  // peds and traffic spawn around the player, models are culled from the camera
+    sa::PlayerInput idle;
+    idle.camYaw = r.cam.yaw;
+    r.populateNow = true;
+    stepGame(r, idle, 1 / 60.f);
+    r.updateGrass(1 << 20);
+    r.loadStep = 2;
+    return;
+  }
+  if (r.loadStep == 2) {
+    bool idle = r.streamAround(aspect);
+    int got = r.loadedModels - r.loadBase;
+    float frac = got + r.loadLeft > 0 ? (float)got / (float)(got + r.loadLeft) : 1.f;
+    if (idle) frac = 1;
+    r.loadBar = std::max(r.loadBar, std::min(frac, r.loadT / Renderer::kLoadMin));
+    if ((idle && r.loadT >= Renderer::kLoadMin) || r.loadT > Renderer::kLoadMax) {
+      if (!idle) std::fprintf(stderr, "loading: gave up waiting after %.0f s (%d models still missing)\n", r.loadT, r.loadLeft);
+      r.loadBar = 1;
+      r.loadStep = 3;
+    }
+    return;
+  }
+  r.loadOut += dt;  // fade the picture to black, then the game fades in from black
+  if (r.loadOut >= Renderer::kLoadOut) {
+    r.loading = false;
+    r.gameFade = 1;
+    r.resumeGame();
+  }
+}
+
 // ---------------------------------------------------------------- helpers
 
 static std::string exeDir() {
@@ -4133,6 +4283,183 @@ static void teleportAny(Renderer& r, int slot) {
     teleport(r.cam, slot);
   }
 }
+
+// ---------------------------------------------------------------- loading screens
+// The original's loading screen: a loadsc picture (4:3 art, letterboxed here so it keeps its shape) and
+// a light grey progress bar with a black border at (50, 448 - 40) in the game's 640 x 448 space, 180 x 10
+// units, which sits under the logo. Own tiny pipeline (colour only, no depth), so it can draw while the
+// Renderer is still being initialised on the loader thread.
+static const char* kLoadShader = R"(
+#include <metal_stdlib>
+using namespace metal;
+struct LV { float2 p; float2 uv; float4 c; };
+struct LO { float4 p [[position]]; float2 uv; float4 c; };
+vertex LO lvert(uint i [[vertex_id]], constant LV* v [[buffer(0)]]) {
+  LO o;
+  o.p = float4(v[i].p, 0, 1);
+  o.uv = v[i].uv;
+  o.c = v[i].c;
+  return o;
+}
+fragment float4 lfrag(LO i [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+  return t.sample(s, i.uv) * i.c;
+}
+)";
+struct LoadScreen {
+  struct V {
+    float p[2], uv[2], c[4];
+  };
+  id<MTLDevice> dev;
+  id<MTLCommandQueue> queue;  // own queue: the Renderer's is created on the loader thread
+  id<MTLRenderPipelineState> pso;
+  id<MTLSamplerState> samp;
+  id<MTLTexture> white, pic;  // pic: the start-up picture, read before the Renderer has its textures
+  bool init(id<MTLDevice> d, MTLPixelFormat fmt) {
+    if (pso) return true;
+    dev = d;
+    queue = [dev newCommandQueue];
+    NSError* e = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:@(kLoadShader) options:nil error:&e];
+    if (!lib) return false;
+    MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [lib newFunctionWithName:@"lvert"];
+    pd.fragmentFunction = [lib newFunctionWithName:@"lfrag"];
+    pd.colorAttachments[0].pixelFormat = fmt;
+    pd.colorAttachments[0].blendingEnabled = YES;
+    pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+    pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+    pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    pso = [dev newRenderPipelineStateWithDescriptor:pd error:&e];
+    MTLSamplerDescriptor* sd = [MTLSamplerDescriptor new];
+    sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
+    sd.mipFilter = MTLSamplerMipFilterLinear;
+    sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+    samp = [dev newSamplerStateWithDescriptor:sd];
+    MTLTextureDescriptor* wd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:1
+                                                                                 height:1
+                                                                              mipmapped:NO];
+    white = [dev newTextureWithDescriptor:wd];
+    uint32_t px = 0xFFFFFFFF;
+    [white replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&px bytesPerRow:4];
+    return pso != nil;
+  }
+  // One picture straight from models/txd/loadscs.txd (start-up, before the Renderer has loaded feTex).
+  bool loadPicture(const std::string& dataDir, const std::string& name) {
+    std::string d;
+    std::vector<sa::TextureData> list;
+    if (!sa::readFile(sa::resolvePath(dataDir, "models/txd/loadscs.txd"), d) ||
+        !sa::parseTxd({(const uint8_t*)d.data(), d.size()}, list, false))
+      return false;
+    for (auto& t : list) {
+      if (t.name != name || t.levels.empty()) continue;
+      MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                    width:t.widths[0]
+                                                                                   height:t.heights[0]
+                                                                                mipmapped:NO];
+      pic = [dev newTextureWithDescriptor:td];
+      [pic replaceRegion:MTLRegionMake2D(0, 0, t.widths[0], t.heights[0])
+             mipmapLevel:0
+               withBytes:t.levels[0].data()
+             bytesPerRow:t.widths[0] * 4];
+      return true;
+    }
+    return false;
+  }
+  static void quad(std::vector<V>& o, float W, float H, float x0, float y0, float x1, float y1, const float* c) {
+    auto nx = [&](float x) { return x / W * 2 - 1; };
+    auto ny = [&](float y) { return 1 - y / H * 2; };
+    V a{{nx(x0), ny(y0)}, {0, 0}, {c[0], c[1], c[2], c[3]}}, b{{nx(x1), ny(y0)}, {1, 0}, {c[0], c[1], c[2], c[3]}},
+        cc{{nx(x1), ny(y1)}, {1, 1}, {c[0], c[1], c[2], c[3]}}, dd{{nx(x0), ny(y1)}, {0, 1}, {c[0], c[1], c[2], c[3]}};
+    o.insert(o.end(), {a, b, cc, a, cc, dd});
+  }
+  void batch(id<MTLRenderCommandEncoder> enc, std::vector<V>& v, id<MTLTexture> tex) {
+    if (v.empty()) return;
+    [enc setVertexBytes:v.data() length:v.size() * sizeof(V) atIndex:0];  // a few quads, well under 4 KB
+    [enc setFragmentTexture:tex ? tex : white atIndex:0];
+    [enc setFragmentSamplerState:samp atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:v.size()];
+    v.clear();
+  }
+  static id<MTLRenderCommandEncoder> blackPass(id<MTLCommandBuffer> cb, id<MTLTexture> target) {
+    MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = target;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    return [cb renderCommandEncoderWithDescriptor:rp];
+  }
+  static void clear(id<MTLCommandBuffer> cb, id<MTLTexture> target) { [blackPass(cb, target) endEncoding]; }
+  // The full screen: black, the picture faded by `alpha`, and the bar at `bar` (0..1; < 0 hides it).
+  void draw(id<MTLCommandBuffer> cb, id<MTLTexture> target, id<MTLTexture> picture, float alpha, float bar) {
+    id<MTLRenderCommandEncoder> enc = blackPass(cb, target);
+    if (!pso) {  // pipeline failed to build: plain black
+      [enc endEncoding];
+      return;
+    }
+    [enc setRenderPipelineState:pso];
+    float W = (float)target.width, H = (float)target.height;
+    float side = std::min(W, H * 4.f / 3.f), ph = side * 0.75f, x0 = (W - side) / 2, y0 = (H - ph) / 2;
+    float a = std::clamp(alpha, 0.f, 1.f);
+    std::vector<V> v;
+    if (picture) {
+      const float c[4] = {1, 1, 1, a};
+      quad(v, W, H, x0, y0, x0 + side, y0 + ph, c);
+      batch(enc, v, picture);
+    }
+    if (bar >= 0) {
+      float sx = side / 640.f, sy = ph / 448.f;
+      float bx = x0 + 50.f * sx, by = y0 + ph - 40.f * sy, bw = 180.f * sx, bh = 10.f * sy, b = std::max(1.f, 1.5f * sy);
+      const float black[4] = {0, 0, 0, a}, back[4] = {0.30f, 0.30f, 0.30f, a}, grey[4] = {0.882f, 0.882f, 0.882f, a};
+      quad(v, W, H, bx - b, by - b, bx + bw + b, by + bh + b, black);
+      quad(v, W, H, bx, by, bx + bw, by + bh, back);
+      quad(v, W, H, bx, by, bx + bw * std::clamp(bar, 0.f, 1.f), by + bh, grey);
+      batch(enc, v, white);
+    }
+    [enc endEncoding];
+  }
+  // Black over an already drawn frame (the game fading in after loading).
+  void fade(id<MTLCommandBuffer> cb, id<MTLTexture> target, float black) {
+    if (!pso) return;
+    MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = target;
+    rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    [enc setRenderPipelineState:pso];
+    std::vector<V> v;
+    const float c[4] = {0, 0, 0, std::clamp(black, 0.f, 1.f)};
+    quad(v, 1, 1, 0, 0, 1, 1, c);
+    batch(enc, v, white);
+    [enc endEncoding];
+  }
+  // Alpha of the New Game / Load Game screen: fade in from black, out to black when streaming is done.
+  static float loadingAlpha(const Renderer& r) {
+    return std::min(1.f, r.loadT / Renderer::kLoadFadeIn) * (1.f - std::min(1.f, r.loadOut / Renderer::kLoadOut));
+  }
+};
+static LoadScreen gLoadScreen;
+
+// App start: the window opens at once and shows the loading screen while a loader thread runs
+// initAudio() and Renderer::init(). The main thread touches only the atomics until `done`.
+struct Boot {
+  bool active = false;
+  std::atomic<bool> done{false}, audioUp{false}, screenUp{false};  // screenUp: gLoadScreen is ready
+  bool ok = false;  // written by the loader thread before `done`
+  std::string err;
+  std::thread thread;
+  float t = 0, out = 0, bar = 0, tune = 0;
+  int tuneVoice[2] = {0, 0};
+  bool skipMenu = false;
+  std::function<void()> place;  // start position from the command line, needs the loaded world
+  id<MTLDevice> dev;            // set on the main thread before the loader starts
+  id<MTLCommandQueue> queue;
+  Clock::time_point start;      // process start
+  double windowMs = 0;          // first loading screen frame, after process start
+  static constexpr float kFadeIn = 0.5f, kFadeOut = 0.5f, kMinShow = 1.2f, kTune = 0.45f;
+};
+static Boot& gBoot = *new Boot();  // never destroyed: quitting during start-up leaves the loader thread detached
 
 static bool writePng(const std::string& path, const uint8_t* bgra, int w, int h) {
   CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
@@ -4341,6 +4668,100 @@ static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
   return ok ? 0 : 1;
 }
 
+// Test hook `--menu loading`: starts a new game behind the loading screen exactly like the app does
+// (background streaming, 60 Hz pacing), saves the screen once the bar is half full, then plays 90 game
+// frames and reports how much was still streaming in after the fade (world popping in).
+static int runLoadingSnapshot(Renderer& r, const std::string& out, int w, int h) {
+  MTLTextureDescriptor* cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                width:w
+                                                                               height:h
+                                                                            mipmapped:NO];
+  cd.usage = MTLTextureUsageRenderTarget;
+  cd.storageMode = MTLStorageModeShared;
+  id<MTLTexture> color = [r.device newTextureWithDescriptor:cd];
+  MTLTextureDescriptor* dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                width:w
+                                                                               height:h
+                                                                            mipmapped:NO];
+  dd.usage = MTLTextureUsageRenderTarget;
+  dd.storageMode = MTLStorageModePrivate;
+  id<MTLTexture> depth = [r.device newTextureWithDescriptor:dd];
+  if (!gLoadScreen.init(r.device, MTLPixelFormatBGRA8Unorm)) {
+    std::fprintf(stderr, "loading screen pipeline failed\n");
+    return 1;
+  }
+  float aspect = (float)w / h;
+  r.startWorkers(3);
+  r.newGame();
+  bool saved = false, ok = false;
+  float shotBar = 0;
+  int frames = 0;
+  auto t0 = Clock::now();
+  while (r.loading && frames < 60 * 30) {
+    auto f0 = Clock::now();
+    @autoreleasepool {
+      tickLoading(r, 1 / 60.f, aspect);
+      id<MTLCommandBuffer> cb = [r.queue commandBuffer];
+      r.flushMips(cb);
+      bool shoot = !saved && r.loadBar >= 0.5f;
+      gLoadScreen.draw(cb, color, r.feTex[r.loadPic], LoadScreen::loadingAlpha(r), r.loadBar);
+      [cb commit];
+      if (shoot) {
+        [cb waitUntilCompleted];
+        std::vector<uint8_t> px((size_t)w * h * 4);
+        [color getBytes:px.data() bytesPerRow:(NSUInteger)w * 4 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+        ok = writePng(out, px.data(), w, h);
+        saved = true, shotBar = r.loadBar;
+      }
+    }
+    frames++;
+    double spent = std::chrono::duration<double, std::milli>(Clock::now() - f0).count();
+    if (spent < 1000.0 / 60) std::this_thread::sleep_for(std::chrono::microseconds((long)((1000.0 / 60 - spent) * 1000)));
+  }
+  double loadS = std::chrono::duration<double>(Clock::now() - t0).count();
+  int streamed = r.loadedModels - r.loadBase;
+  // The first 1.5 s of gameplay, standing still: anything still loading now would pop in on screen.
+  int busyFrames = 0, maxPending = 0, before = r.loadedModels;
+  std::set<int> had;
+  for (auto& kv : r.models)
+    if (kv.second.state == 1) had.insert(kv.first);
+  for (int i = 0; i < 90; i++) {
+    @autoreleasepool {
+      sa::PlayerInput idle;
+      idle.camYaw = r.cam.yaw;
+      stepGame(r, idle, 1 / 60.f);
+      MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+      rp.colorAttachments[0].texture = color;
+      rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+      rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+      rp.depthAttachment.texture = depth;
+      id<MTLCommandBuffer> cb = [r.queue commandBuffer];
+      r.encode(cb, rp, aspect, 0);
+      [cb commit];
+      [cb waitUntilCompleted];
+      if (r.lastPending > 0 || r.inFlight > 0) busyFrames++;
+      maxPending = std::max(maxPending, r.lastPending + (int)r.inFlight);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+  }
+  int lateMap = 0, lateCars = 0;  // models that arrived after the fade: map objects would be visible pop-in
+  for (auto& kv : r.models) {
+    if (kv.second.state != 1 || had.count(kv.first)) continue;
+    bool car = false;
+    for (auto& tc : r.traffic) car |= tc.car.id == kv.first;
+    for (auto& p : r.parked) car |= p.second.id == kv.first;
+    (car ? lateCars : lateMap)++;
+  }
+  std::fprintf(stderr,
+               "loading: %s %.2f s (%d frames, picture %s, bar %.2f in the snapshot), %d models streamed, %zu peds, %zu "
+               "traffic cars; first 1.5 s of play: %d models loaded (%d map, %d newly spawned cars), %d frames streaming "
+               "(max %d pending)\n",
+               saved ? "screen saved," : "NO SNAPSHOT,", loadS, frames, r.loadPic.c_str(), shotBar, streamed, r.peds.size(),
+               r.traffic.size(), r.loadedModels - before, lateMap, lateCars, busyFrames, maxPending);
+  r.stopWorkers();
+  return ok ? 0 : 1;
+}
+
 // ---------------------------------------------------------------- interactive app
 
 @interface SAView : MTKView
@@ -4355,13 +4776,47 @@ static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
 
 static std::set<unsigned short> gKeys;
 static bool gShift = false, gAlt = false, gCaptured = false;
+static bool gCursorHidden = false;  // our one NSCursor hide is in effect
+static __weak SAView* gView = nil;
 
-static void setCapture(bool on) {
-  if (on == gCaptured) return;
-  gCaptured = on;
-  CGAssociateMouseAndMouseCursorPosition(on ? false : true);
-  if (on) [NSCursor hide];
+// The only place that hides or shows the macOS cursor. [NSCursor hide]/[NSCursor unhide] nest (every
+// hide needs its own unhide), so the state lives here and a call is made only when it changes; calling
+// this again is harmless. Hidden while gameplay has captured the mouse, and while a menu or a loading
+// screen is up with the mouse over the game view of the active app: menus draw the game's own pointer
+// instead. Shown when the mouse is outside the view (title bar, other windows, desktop), when the app is
+// not active, and when the window is minimised. Also keeps the game pointer at the real mouse position.
+static void syncCursor() {
+  SAView* v = gView;
+  NSWindow* w = v.window;
+  bool over = false;
+  NSPoint p = NSZeroPoint;
+  if (v && w && NSApp.active && w.visible && !w.miniaturized) {
+    p = [v convertPoint:[w mouseLocationOutsideOfEventStream] fromView:nil];
+    over = NSPointInRect(p, v.bounds) &&
+           [NSWindow windowNumberAtPoint:[NSEvent mouseLocation] belowWindowWithWindowNumber:0] == w.windowNumber;
+  }
+  Renderer* r = gBoot.active ? nullptr : v.renderer;  // nothing of the Renderer is touched while it loads
+  bool frontend = gBoot.active || (r && (r->inMenu || r->loading));
+  if (r && r->inMenu) {
+    double sc = v.drawableSize.width / std::max(1.0, v.bounds.size.width);
+    r->mouseX = over ? (float)(p.x * sc) : -1.f;
+    r->mouseY = over ? (float)((v.bounds.size.height - p.y) * sc) : -1.f;
+  }
+  // wantCapture: a menu has just closed and the next frame captures the mouse, so don't flash it in between.
+  bool hide = gCaptured || (over && (frontend || (r && r->wantCapture)));
+  if (hide == gCursorHidden) return;
+  gCursorHidden = hide;
+  if (hide) [NSCursor hide];
   else [NSCursor unhide];
+}
+
+// Gameplay mouse look: the cursor is detached from the mouse (and hidden by syncCursor).
+static void setCapture(bool on) {
+  if (on != gCaptured) {
+    gCaptured = on;
+    CGAssociateMouseAndMouseCursorPosition(on ? false : true);
+  }
+  syncCursor();
 }
 
 @implementation SAView
@@ -4370,35 +4825,43 @@ static void setCapture(bool on) {
 }
 - (void)keyDown:(NSEvent*)e {
   unsigned short k = e.keyCode;
+  if (gBoot.active) return;  // still loading
   Renderer& r = *self.renderer;
+  if (r.loading) return;
   if (r.inMenu) {
     r.menuKey(k);
     return;
   }
   if (k == 53) {  // Esc: pause menu, as in the original
-    setCapture(false);
+    r.openMenu(Renderer::Page::Pause);  // first, so releasing the mouse keeps the cursor hidden over the menu
     gKeys.clear();
-    r.openMenu(Renderer::Page::Pause);
+    setCapture(false);
     return;
   }
+  bool ctrl = (e.modifierFlags & NSEventModifierFlagControl) != 0;
   if (!e.isARepeat) {
-    static const unsigned short digits[] = {18, 19, 20, 21, 23};  // 1..5
-    for (int i = 0; i < 5; i++)
-      if (k == digits[i]) teleportAny(r, i);
-    if (k == 33) r.drawScale = std::max(0.4f, r.drawScale - 0.2f);  // [
-    if (k == 30) r.drawScale = std::min(3.0f, r.drawScale + 0.2f);  // ]
-    if (k == 47) r.clockHours = std::fmod(r.clockHours + 1.0f, 24.0f);   // .  +1 hour
-    if (k == 43) r.clockHours = std::fmod(r.clockHours + 23.0f, 24.0f);  // ,  -1 hour
-    if (k == 17) r.clockRunning = !r.clockRunning;                       // T  freeze / resume time
-    if (k == 4 && !r.driving) r.hudOn = !r.hudOn;                        // H  show / hide HUD (horn in a car)
-    if (k == 15 && r.driving) r.nextStation(1);                          // R  next radio station
-    if (k == 5) r.grassOn = !r.grassOn;                                  // G  grass on / off
-    if (k == 35) r.pedsOn = !r.pedsOn;                                   // P  pedestrians on / off
-    if (k == 9) r.carsOn = !r.carsOn;                                    // V  parked cars on / off
-    if (k == 36 || k == 76 || k == 3) pressF(r);                         // Enter / F: enter or exit car
-    if (k == 29) toggleFly(r);                                           // 0: debug free camera
+    // Debug toggles: F5-F10 (fn + key on Mac keyboards) or Control + the old letter, so that plain
+    // letters and digits only do what they do in the original game.
+    if (k == 96 || (ctrl && k == 4)) r.hudOn = !r.hudOn;                // F5  / Ctrl+H  HUD on / off
+    if (k == 97 || (ctrl && k == 5)) r.grassOn = !r.grassOn;            // F6  / Ctrl+G  grass on / off
+    if (k == 98 || (ctrl && k == 35)) r.pedsOn = !r.pedsOn;             // F7  / Ctrl+P  pedestrians on / off
+    if (k == 100 || (ctrl && k == 9)) r.carsOn = !r.carsOn;             // F8  / Ctrl+V  parked cars on / off
+    if (k == 101 || (ctrl && k == 17)) r.clockRunning = !r.clockRunning;  // F9  / Ctrl+T  freeze / resume time
+    if (k == 109 || (ctrl && k == 29)) toggleFly(r);                     // F10 / Ctrl+0  free camera
+    if (ctrl) {
+      static const unsigned short digits[] = {18, 19, 20, 21, 23};  // Ctrl+1..5: teleport
+      for (int i = 0; i < 5; i++)
+        if (k == digits[i]) teleportAny(r, i);
+      if (k == 33) r.drawScale = std::max(0.4f, r.drawScale - 0.2f);      // Ctrl+[  draw distance
+      if (k == 30) r.drawScale = std::min(3.0f, r.drawScale + 0.2f);      // Ctrl+]
+      if (k == 47) r.clockHours = std::fmod(r.clockHours + 1.0f, 24.0f);   // Ctrl+.  +1 hour
+      if (k == 43) r.clockHours = std::fmod(r.clockHours + 23.0f, 24.0f);  // Ctrl+,  -1 hour
+    } else {
+      if (k == 15 && r.driving) r.nextStation(1);   // R  next radio station
+      if (k == 36 || k == 76 || k == 3) pressF(r);  // Enter / F: enter or exit car
+    }
   }
-  gKeys.insert(k);
+  if (!ctrl) gKeys.insert(k);  // held keys for movement (Ctrl+H must not sound the horn)
 }
 - (void)keyUp:(NSEvent*)e {
   gKeys.erase(e.keyCode);
@@ -4413,16 +4876,28 @@ static void setCapture(bool on) {
   self.renderer->mouseX = (float)(p.x * sc);
   self.renderer->mouseY = (float)((self.bounds.size.height - p.y) * sc);
 }
+// Tracking area (whole view, NSTrackingInVisibleRect): the cursor shows again as soon as the mouse
+// leaves the game view and hides when it comes back over a menu.
+- (void)mouseEntered:(NSEvent*)e {
+  syncCursor();
+}
+- (void)mouseExited:(NSEvent*)e {
+  syncCursor();
+}
 - (void)mouseDown:(NSEvent*)e {
+  if (gBoot.active) return;
   Renderer& r = *self.renderer;
+  if (r.loading) return;
   if (r.inMenu) {
     [self menuPointer:e];
     r.menuClick();
+    syncCursor();  // the click may have closed the menu (Resume, New Game)
     return;
   }
   setCapture(true);
 }
 - (void)scrollWheel:(NSEvent*)e {
+  if (gBoot.active) return;
   Renderer& r = *self.renderer;
   if (r.inMenu && r.page == Renderer::Page::Map)
     r.mapZoom = std::clamp(r.mapZoom * (e.scrollingDeltaY > 0 ? 1.1f : 1 / 1.1f), 1.f, 6.f);
@@ -4437,6 +4912,7 @@ static void setCapture(bool on) {
   c.pitch = std::clamp(c.pitch - (float)e.deltaY * 0.0025f, lo, hi);
 }
 - (void)mouseMoved:(NSEvent*)e {
+  if (gBoot.active) return;
   if (self.renderer->inMenu) {
     [self menuPointer:e];
     self.renderer->menuHover();
@@ -4466,8 +4942,14 @@ static void setCapture(bool on) {
   self.window.title = @"SA Native";
   self.window.delegate = self;
   self.window.acceptsMouseMovedEvents = YES;
-  self.view = [[SAView alloc] initWithFrame:frame device:self.renderer->device];
+  self.view = [[SAView alloc] initWithFrame:frame device:gBoot.dev];  // the Renderer may still be loading
   self.view.renderer = self.renderer;
+  gView = self.view;
+  [self.view addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
+                                                          options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways |
+                                                                  NSTrackingInVisibleRect
+                                                            owner:self.view
+                                                         userInfo:nil]];
   self.view.colorPixelFormat = MTLPixelFormatBGRA8Unorm;
   self.view.depthStencilPixelFormat = MTLPixelFormatDepth32Float;
   self.view.clearDepth = 0.0;
@@ -4490,6 +4972,82 @@ static void setCapture(bool on) {
   setCapture(false);
   gKeys.clear();
 }
+- (void)windowDidBecomeKey:(NSNotification*)n {
+  syncCursor();
+}
+// App activation (Cmd-Tab, clicking another app): give the cursor back while inactive.
+- (void)applicationDidResignActive:(NSNotification*)n {
+  setCapture(false);
+  gKeys.clear();
+  syncCursor();
+}
+- (void)applicationDidBecomeActive:(NSNotification*)n {
+  syncCursor();
+}
+- (void)applicationWillTerminate:(NSNotification*)n {
+  gCaptured = false;
+  CGAssociateMouseAndMouseCursorPosition(true);
+  if (gCursorHidden) [NSCursor unhide], gCursorHidden = false;
+  if (gBoot.thread.joinable()) gBoot.thread.detach();  // quit during start-up: don't wait for the loader
+}
+
+// Start-up loading screen, one frame. Only gBoot and the Renderer's boot atomics are read until the
+// loader thread is done; then the rest of the start-up runs here on the main thread.
+- (void)bootFrame:(MTKView*)v dt:(float)dt {
+  Renderer& r = *self.renderer;
+  bool screen = gBoot.screenUp.load();
+  if (screen && gBoot.windowMs == 0) {
+    gBoot.windowMs = std::chrono::duration<double, std::milli>(Clock::now() - gBoot.start).count();
+    dt = 0;  // the first frame with the picture starts the fade-in
+  }
+  if (screen) gBoot.t += dt;
+  syncCursor();
+  bool ready = gBoot.done.load();
+  if (ready && gBoot.t >= Boot::kMinShow) gBoot.out += dt;
+  float alpha = std::min(1.f, gBoot.t / Boot::kFadeIn) * (1.f - std::min(1.f, gBoot.out / Boot::kFadeOut));
+  // The loading tune (GENRL bank 82, one of four stereo pairs) as in the original, following the fades
+  // until the frontend takes it over. initAudio() has finished once audioUp is set.
+  if (gBoot.audioUp.load() && r.audioReady) {
+    if (!gBoot.tuneVoice[0]) {
+      int seed = (int)(std::chrono::steady_clock::now().time_since_epoch().count() % 4);
+      gBoot.tuneVoice[0] = r.sfxPlay(82, 2 * seed, 0, 1, sa::kBusFrontend, -1, true);
+      gBoot.tuneVoice[1] = r.sfxPlay(82, 2 * seed + 1, 0, 1, sa::kBusFrontend, 1, true);
+    }
+    gBoot.tune = Boot::kTune * std::min(1.f, gBoot.t / Boot::kFadeIn);
+    for (int h : gBoot.tuneVoice)
+      if (h) r.mixer.set(h, gBoot.tune, 1);
+  }
+  gBoot.bar = std::max(gBoot.bar, ready ? 1.f : r.bootProgress());
+  if (id<CAMetalDrawable> drawable = v.currentDrawable) {
+    id<MTLCommandBuffer> cb = [gBoot.queue commandBuffer];
+    if (gBoot.screenUp.load()) gLoadScreen.draw(cb, drawable.texture, gLoadScreen.pic, alpha, gBoot.bar);
+    else LoadScreen::clear(cb, drawable.texture);  // black until the loading screen's pipeline is built
+    [cb presentDrawable:drawable];
+    [cb commit];
+  }
+  if (gBoot.out >= Boot::kFadeOut) [self finishBoot];
+}
+- (void)finishBoot {
+  Renderer& r = *self.renderer;
+  gBoot.thread.join();
+  if (!gBoot.ok) {
+    std::fprintf(stderr, "init failed: %s\n", gBoot.err.c_str());
+    gBoot.active = false;
+    [NSApp terminate:nil];
+    return;
+  }
+  std::fprintf(stderr, "startup: %s; loading screen shown %.0f ms after launch, for %.2f s\n", r.bootReport().c_str(),
+               gBoot.windowMs, gBoot.t);
+  if (gBoot.place) gBoot.place();
+  r.startWorkers(3);
+  r.loadTune[0] = gBoot.tuneVoice[0], r.loadTune[1] = gBoot.tuneVoice[1];  // the frontend keeps the tune going
+  r.tuneLevel = gBoot.tune;
+  if (!gBoot.skipMenu) r.openMenu(Renderer::Page::Title);
+  else r.gameStarted = true;
+  gBoot.active = false;
+  _last = Clock::now();
+  syncCursor();
+}
 - (void)mtkView:(MTKView*)v drawableSizeWillChange:(CGSize)size {
 }
 
@@ -4498,6 +5056,10 @@ static void setCapture(bool on) {
   float dt = std::min(0.1f, std::chrono::duration<float>(now - _last).count());
   _worstMs = std::max(_worstMs, dt * 1000.0);
   _last = now;
+  if (gBoot.active) {  // start-up loading screen; the Renderer is still being built on the loader thread
+    [self bootFrame:v dt:dt];
+    return;
+  }
   Renderer& r = *self.renderer;
   Camera& c = r.cam;
   auto has = [](unsigned short k) { return gKeys.count(k) > 0; };
@@ -4507,7 +5069,7 @@ static void setCapture(bool on) {
     [NSApp terminate:nil];
     return;
   }
-  if (r.inMenu && gCaptured) {  // a menu opened from gameplay (e.g. the save point)
+  if ((r.inMenu || r.loading) && gCaptured) {  // a menu opened from gameplay (e.g. the save point)
     setCapture(false);
     gKeys.clear();
   }
@@ -4515,6 +5077,18 @@ static void setCapture(bool on) {
     r.wantCapture = false;
     gKeys.clear();
     setCapture(true);
+  }
+  syncCursor();  // menus open and close from many places; this catches every change of state
+  if (r.loading) {  // New Game / Load Game: the loading screen while the start area streams in
+    tickLoading(r, dt, (float)(v.drawableSize.width / std::max(1.0, v.drawableSize.height)));
+    if (id<CAMetalDrawable> drawable = v.currentDrawable) {
+      id<MTLCommandBuffer> cb = [r.queue commandBuffer];
+      r.flushMips(cb);
+      gLoadScreen.draw(cb, drawable.texture, r.feTex[r.loadPic], LoadScreen::loadingAlpha(r), r.loadBar);
+      [cb presentDrawable:drawable];
+      [cb commit];
+    }
+    return;
   }
   if (r.inMenu) {
     r.tickMenu(dt);
@@ -4565,6 +5139,10 @@ static void setCapture(bool on) {
   id<MTLCommandBuffer> cb = [r.queue commandBuffer];
   CGSize sz = v.drawableSize;
   r.encode(cb, rp, (float)(sz.width / std::max(1.0, sz.height)), 0);
+  if (r.gameFade > 0) {  // fading in from black after the loading screen
+    if (!r.inMenu) gLoadScreen.fade(cb, drawable.texture, r.gameFade);
+    r.gameFade -= dt / Renderer::kGameFadeIn;
+  }
   [cb presentDrawable:drawable];
   [cb commit];
 
@@ -4573,7 +5151,7 @@ static void setCapture(bool on) {
   if (since > 0.5) {
     self.window.title = [NSString
         stringWithFormat:@"SA Native  |  %.0f fps (worst %.0f ms)  |  %s  |  pos %.0f %.0f %.0f  |  %d objects, %d "
-                         @"draws  |  %d streaming  |  %02d:%02d  |  F/Enter: car, 1-5: teleport, ,/. time",
+                         @"draws  |  %d streaming  |  %02d:%02d  |  F/Enter: car, Ctrl+1-5: teleport, Ctrl+,/.: time",
                          _frames / since, _worstMs,
                          r.driving ? "driving" : (r.walkMode ? "on foot" : "flying"),
                          r.walkMode ? r.player.pos.x : c.pos[0], r.walkMode ? r.player.pos.y : c.pos[1],
@@ -4687,6 +5265,7 @@ static int runBench(Renderer& r, int frames, int w, int h, const std::string& sh
 }
 
 int main(int argc, const char** argv) {
+  auto procStart = Clock::now();
   @autoreleasepool {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     // Keep the process out of App Nap and timer coalescing so frames are paced evenly.
@@ -4750,21 +5329,28 @@ int main(int argc, const char** argv) {
       return 1;
     }
     std::string err;
-    if (!r->init(dev, MTLPixelFormatBGRA8Unorm, dataDir, err)) {
-      std::fprintf(stderr, "init failed: %s\n", err.c_str());
-      return 1;
-    }
     bool offscreen = !snapshot.empty() || bench > 0;
-    r->walkMode = mode == -1 ? !(offscreen && !bench) : mode == 1;
-    if (r->walkMode) {
-      r->cam.yaw = kSpots[spot].yaw;
-      teleportAny(*r, spot);
-      if (playerSet) placePlayer(*r, playerX, playerY);
-      if (yawSet) r->cam.yaw = yawArg;
-    } else if (!camSet) {
-      teleport(r->cam, spot);
+    // Start position from the command line; needs the loaded world (the app runs it after start-up).
+    auto place = [=] {
+      r->walkMode = mode == -1 ? !(offscreen && !bench) : mode == 1;
+      if (r->walkMode) {
+        r->cam.yaw = kSpots[spot].yaw;
+        teleportAny(*r, spot);
+        if (playerSet) placePlayer(*r, playerX, playerY);
+        if (yawSet) r->cam.yaw = yawArg;
+      } else if (!camSet) {
+        teleport(r->cam, spot);
+      }
+    };
+    if (offscreen) {  // test renders and benchmarks load synchronously
+      r->bootBegin();
+      if (!r->init(dev, MTLPixelFormatBGRA8Unorm, dataDir, err)) {
+        std::fprintf(stderr, "init failed: %s\n", err.c_str());
+        return 1;
+      }
+      place();
     }
-    if (!gAudioOut.empty()) r->initAudio(dataDir, false);
+    if (offscreen && !gAudioOut.empty()) r->initAudio(dataDir, false);
     if (bench) return runBench(*r, bench, snapW, snapH, snapshot);
     if (!menuArg.empty()) {
       static const std::pair<const char*, Renderer::Page> pages[] = {
@@ -4775,11 +5361,35 @@ int main(int argc, const char** argv) {
       for (auto& pg : pages)
         if (menuArg == pg.first) r->openMenu(pg.second), r->pageTime = 1.5f;
     }
+    if (!snapshot.empty() && menuArg == "loading") return runLoadingSnapshot(*r, snapshot, snapW, snapH);
     if (!snapshot.empty()) return runSnapshot(*r, snapshot, snapW, snapH);
-    r->startWorkers(3);
-    r->initAudio(dataDir, true);
-    if (!skipMenu) r->openMenu(Renderer::Page::Title);
-    else r->gameStarted = true;
+    // Interactive: the window opens at once with the loading screen; a loader thread runs initAudio()
+    // and Renderer::init(); the delegate finishes the start-up (workers, title screen) when it is done.
+    gBoot.start = procStart;
+    gBoot.dev = dev;
+    gBoot.queue = [dev newCommandQueue];
+    gBoot.active = true;
+    gBoot.skipMenu = skipMenu;
+    gBoot.place = place;
+    gBoot.thread = std::thread([r, dev, dataDir] {
+      pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+      @autoreleasepool {
+        // The loading screen itself first (its shader compile takes a few hundred ms, so it runs here
+        // while AppKit opens the window), then audio so the loading tune plays while the world loads.
+        std::mt19937 pick{std::random_device{}()};
+        if (gLoadScreen.init(dev, MTLPixelFormatBGRA8Unorm))
+          gLoadScreen.loadPicture(dataDir, "loadsc" + std::to_string(1 + (int)(pick() % 14)));
+        gBoot.screenUp = true;
+        r->bootBegin();
+        r->initAudio(dataDir, true);
+        r->bootMark(0);
+        gBoot.audioUp = true;
+        std::string e;
+        gBoot.ok = r->init(dev, MTLPixelFormatBGRA8Unorm, dataDir, e);
+        gBoot.err = e;
+      }
+      gBoot.done = true;
+    });
 
     NSApplication* app = [NSApplication sharedApplication];
     [app setActivationPolicy:NSApplicationActivationPolicyRegular];
