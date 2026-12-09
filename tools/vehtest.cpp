@@ -115,10 +115,11 @@ int main(int argc, char** argv) {
       s.update(cw, hd, in, kDt);
       if (i % 10 == 0 || i == steps - 1)
         std::printf("%4d pos %.2f %.2f %.2f v %.2f %.2f %.2f speed %.2f yaw %.2f pitch %.2f roll %.2f gear %d thr %.2f contact %d%d%d%d "
-                    "off %.2f %.2f %.2f %.2f rest %d impact %.2f\n",
+                    "off %.2f %.2f %.2f %.2f spin %.2f %.2f %.2f %.2f steer %.3f rest %d impact %.2f\n",
                     i, s.pos.x, s.pos.y, s.pos.z, s.vel.x, s.vel.y, s.vel.z, s.speed, s.angle, s.pitch, s.roll, s.gear, s.throttleState,
                     s.wheelContact[0], s.wheelContact[1], s.wheelContact[2], s.wheelContact[3], s.wheelOffset[0], s.wheelOffset[1],
-                    s.wheelOffset[2], s.wheelOffset[3], s.atRest, s.lastImpact);
+                    s.wheelOffset[2], s.wheelOffset[3], s.wheelSpin[0], s.wheelSpin[1], s.wheelSpin[2], s.wheelSpin[3], s.steerAngle,
+                    s.atRest, s.lastImpact);
     }
     return 0;
   }
