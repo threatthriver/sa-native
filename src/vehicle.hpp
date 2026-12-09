@@ -25,6 +25,9 @@ struct VehicleState {
   float col[2][4] = {{0.8f, 0.8f, 0.8f, 1.f}, {0.8f, 0.8f, 0.8f, 1.f}};
   bool grounded = false;
   float speed = 0;      // signed forward speed (m/s)
+  // Per wheel, 0 front-left, 1 front-right, 2 rear-left, 3 rear-right (for drawing).
+  float wheelSpin[4] = {0, 0, 0, 0};    // rolling angle (radians), grows when driving forward
+  float wheelOffset[4] = {0, 0, 0, 0};  // suspension travel from the rest position (m, + = up)
 
   void update(const CollisionWorld& cw, const HandlingData& hd, const VehicleInput& in, float dt);
   // Builds a column-major 4x4 model matrix for rendering.

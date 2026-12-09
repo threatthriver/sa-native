@@ -17,18 +17,40 @@ struct VehicleDef {
   float wheelScaleF = 0.7f, wheelScaleR = 0.7f;
 };
 
+// One line of data/handling.cfg (columns A..aj as documented in the file's own header).
 struct HandlingData {
-  std::string id;
-  float mass = 1500.f;
-  float turnMass = 3500.f;
-  float dragMult = 2.0f;
-  float tractionMult = 0.75f;
-  float tractionLoss = 0.85f;
-  float maxVelocity = 160.f;   // km/h
-  float engineAccel = 20.f;    // m/s^2
-  float brakeDecel = 8.f;      // m/s^2
-  float steeringLock = 32.f;   // degrees
-  char driveType = 'R';        // F, R, 4
+  std::string id;              // A
+  float mass = 1500.f;         // B kg
+  float turnMass = 3500.f;     // C
+  float dragMult = 2.0f;       // D
+  float com[3] = {0, 0, 0};    // F G H centre of mass offset (m)
+  int percentSubmerged = 75;   // I
+  float tractionMult = 0.75f;  // J
+  float tractionLoss = 0.85f;  // K
+  float tractionBias = 0.5f;   // L front share of grip
+  int gears = 5;               // M
+  float maxVelocity = 160.f;   // N km/h
+  float engineAccel = 20.f;    // O m/s^2
+  float engineInertia = 10.f;  // P
+  char driveType = 'R';        // Q F, R, 4
+  char engineType = 'P';       // R P, D, E
+  float brakeDecel = 8.f;      // S m/s^2
+  float brakeBias = 0.5f;      // T front share of braking
+  bool abs = false;            // U
+  float steeringLock = 32.f;   // V degrees
+  float suspForce = 1.2f;      // a
+  float suspDamping = 0.1f;    // b
+  float suspHighSpdComDamp = 0;// c
+  float suspUpper = 0.3f;      // d m
+  float suspLower = -0.15f;    // e m
+  float suspBias = 0.5f;       // f front share
+  float antiDive = 0.3f;       // g
+  float seatOffset = 0.25f;    // aa
+  float collisionDamageMult = 0.5f;  // ab
+  int monetaryValue = 10000;   // ac
+  uint32_t modelFlags = 0;     // af (hex)
+  uint32_t handlingFlags = 0;  // ag (hex)
+  int frontLights = 0, rearLights = 0, animGroup = 0;  // ah ai aj
 };
 
 struct PedDef {

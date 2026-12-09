@@ -69,6 +69,13 @@ class RoadPaths {
   size_t totalNaviNodes() const { return totalNavi_; }
   // Maps world (x, y) to area index 0..63 (8x8 grid over -3000..+3000).
   static int areaAt(float x, float y);
+  // Shared traffic-light cycle (28 s), by game-independent seconds: navi light phase 1
+  // (north-south) is green 0-9 s, amber 9-11; phase 2 (west-east) green 11-20, amber 20-22;
+  // 22-28 all red, when pedestrians cross.
+  enum Light { kGreen = 0, kAmber = 1, kRed = 2 };
+  static constexpr float kLightCycle = 28.f;
+  static int lightFor(int phase, double seconds);
+  static bool pedsMayCross(double seconds);
 
  private:
   PathArea areas_[64];

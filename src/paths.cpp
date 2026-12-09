@@ -1,6 +1,7 @@
 #include "paths.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -19,6 +20,20 @@ int RoadPaths::areaAt(float x, float y) {
   int ix = std::clamp((int)((x + 3000.f) / 750.f), 0, 7);
   int iy = std::clamp((int)((y + 3000.f) / 750.f), 0, 7);
   return iy * 8 + ix;
+}
+
+int RoadPaths::lightFor(int phase, double seconds) {
+  if (phase != 1 && phase != 2) return kGreen;
+  double t = seconds - kLightCycle * std::floor(seconds / kLightCycle);
+  double g0 = phase == 1 ? 0 : 11;
+  if (t >= g0 && t < g0 + 9) return kGreen;
+  if (t >= g0 + 9 && t < g0 + 11) return kAmber;
+  return kRed;
+}
+
+bool RoadPaths::pedsMayCross(double seconds) {
+  double t = seconds - kLightCycle * std::floor(seconds / kLightCycle);
+  return t >= 22;
 }
 
 bool RoadPaths::validVehNode(uint16_t area, uint16_t node) const {

@@ -136,19 +136,45 @@ bool Population::load(const std::string& root, const ImgSet& img, std::string& e
       l = trim(l);
       if (l.empty() || !std::isalnum((unsigned char)l[0])) continue;
       auto f = splitFields(l);
-      if (f.size() < 22) continue;
+      // Car lines have 36 columns (A..aj; the header's column E is not in the data). Lines
+      // starting with '!' (bikes), '$' (flying) and '%' (boats) are skipped by the isalnum test.
+      if (f.size() < 36) continue;
+      auto F = [&](int i) { return (float)std::atof(f[(size_t)i].c_str()); };
+      auto I = [&](int i) { return std::atoi(f[(size_t)i].c_str()); };
+      auto C = [&](int i, char d) { return f[(size_t)i].empty() ? d : (char)std::toupper((unsigned char)f[(size_t)i][0]); };
       HandlingData h;
       h.id = lower(f[0]);
-      h.mass = std::max(100.f, (float)std::atof(f[1].c_str()));
-      h.turnMass = std::max(100.f, (float)std::atof(f[2].c_str()));
-      h.dragMult = std::max(0.1f, (float)std::atof(f[3].c_str()));
-      h.tractionMult = std::clamp((float)std::atof(f[9].c_str()), 0.3f, 2.5f);
-      h.tractionLoss = std::clamp((float)std::atof(f[10].c_str()), 0.2f, 1.2f);
-      h.maxVelocity = std::max(30.f, (float)std::atof(f[13].c_str()));
-      h.engineAccel = std::max(4.f, (float)std::atof(f[14].c_str()));
-      h.driveType = f[16].empty() ? 'R' : (char)std::toupper((unsigned char)f[16][0]);
-      h.brakeDecel = std::max(2.f, (float)std::atof(f[18].c_str()));
-      h.steeringLock = std::clamp((float)std::atof(f[21].c_str()), 15.f, 45.f);
+      h.mass = std::max(1.f, F(1));
+      h.turnMass = std::max(1.f, F(2));
+      h.dragMult = std::max(0.f, F(3));
+      h.com[0] = F(4), h.com[1] = F(5), h.com[2] = F(6);
+      h.percentSubmerged = I(7);
+      h.tractionMult = F(8);
+      h.tractionLoss = F(9);
+      h.tractionBias = F(10);
+      h.gears = std::clamp(I(11), 1, 6);
+      h.maxVelocity = std::max(5.f, F(12));
+      h.engineAccel = std::max(0.1f, F(13));
+      h.engineInertia = F(14);
+      h.driveType = C(15, 'R');
+      h.engineType = C(16, 'P');
+      h.brakeDecel = std::max(0.1f, F(17));
+      h.brakeBias = F(18);
+      h.abs = I(19) != 0;
+      h.steeringLock = std::clamp(F(20), 5.f, 60.f);
+      h.suspForce = F(21);
+      h.suspDamping = F(22);
+      h.suspHighSpdComDamp = F(23);
+      h.suspUpper = F(24);
+      h.suspLower = F(25);
+      h.suspBias = F(26);
+      h.antiDive = F(27);
+      h.seatOffset = F(28);
+      h.collisionDamageMult = F(29);
+      h.monetaryValue = I(30);
+      h.modelFlags = (uint32_t)std::strtoul(f[31].c_str(), nullptr, 16);
+      h.handlingFlags = (uint32_t)std::strtoul(f[32].c_str(), nullptr, 16);
+      h.frontLights = I(33), h.rearLights = I(34), h.animGroup = I(35);
       handling[h.id] = h;
     }
   }

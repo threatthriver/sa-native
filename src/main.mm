@@ -209,6 +209,8 @@ struct TrafficCar {
   uint16_t curArea = 0, curNode = 0;
   uint16_t nextArea = 0, nextNode = 0;
   float speed = 0, targetSpeed = 12.f, laneOffset = 2.0f;
+  float steer = 0;      // front-wheel angle the AI is using (radians, + = left), for drawing
+  float wheelSpin = 0;  // rolling angle (radians), for drawing
 };
 
 struct LoadDone {
@@ -2669,6 +2671,8 @@ class Renderer {
     auto hit = pop.handling.find(vit->second.handlingId);
     return hit == pop.handling.end() ? kDefault : hit->second;
   }
+  // Wheel animation for cars without physics (traffic); filled in by the vehicle visuals work.
+  void animateWheels(float dt) { (void)dt; }
   // Turns the driverless activeCar back into an ordinary parked car.
   void parkActiveCar() {
     ParkedCar pc;
@@ -4040,6 +4044,7 @@ static void stepGame(Renderer& r, const sa::PlayerInput& in, float dt, const sa:
   r.updateSavePoint(dt);
   r.updateParkedCars(dt);
   r.updateTraffic(dt);
+  r.animateWheels(dt);
   r.stepProf[1] = ms(ta), ta = Clock::now();
   r.updatePeds(dt);
   r.stepProf[2] = ms(ta);
