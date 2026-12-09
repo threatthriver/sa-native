@@ -4,6 +4,9 @@
 #import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
 #import <MetalKit/MetalKit.h>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <mach-o/dyld.h>
 #include <pthread/qos.h>
 
@@ -269,7 +272,7 @@ class Renderer {
   std::string zoneLabel, zoneText;
   float zoneTimer = 0;
   // Frontend (title screen, main menu, pause menu).
-  enum class Page { Title, Main, Pause, StartGame, Options, Display, Controls, Map, ConfirmQuit, ConfirmNew };
+  enum class Page { Title, Main, Pause, StartGame, Options, Display, Controls, Map, ConfirmQuit, ConfirmNew, LoadGame, SaveGame };
   bool inMenu = false, gameStarted = false, wantQuit = false, wantCapture = false;
   Page page = Page::Title;
   std::vector<Page> pageStack;
@@ -878,7 +881,18 @@ class Renderer {
               {gxt("FEP_OPT", "Options")}, {gxt("FEP_QUI", "Quit Game")}};
         break;
       case Page::StartGame:
-        it = {{gxt("FES_NGA", "New Game")}, {gxt("FES_LOA", "Load Game"), "", false}, {gxt("FEDS_TB", "Back")}};
+        it = {{gxt("FES_NGA", "New Game")}, {gxt("FES_LOA", "Load Game"), "", anySave()}, {gxt("FEDS_TB", "Back")}};
+        break;
+      case Page::LoadGame:
+      case Page::SaveGame:
+        for (int i = 0; i < kSlots; i++) {
+          SaveData d;
+          bool ok = readSlot(i, d);
+          Item e{std::to_string(i + 1) + "  " + (ok ? (d.zone.empty() ? "SAN ANDREAS" : d.zone) : "SLOT EMPTY"),
+                 ok ? d.when : "", ok || page == Page::SaveGame};
+          it.push_back(e);
+        }
+        it.push_back({page == Page::SaveGame ? "CANCEL" : gxt("FEDS_TB", "Back")});
         break;
       case Page::Options:
         it = {{gxt("FEO_DIS", "Display Setup")}, {gxt("FEO_CON", "Controller Setup")}, {gxt("FEDS_TB", "Back")}};
@@ -924,6 +938,8 @@ class Renderer {
       case Page::Map: return gxt("FEH_MAP", "Map");
       case Page::ConfirmQuit: return gxt("FEP_QUI", "Quit Game");
       case Page::ConfirmNew: return gxt("FEH_SGA", "Start New Game");
+      case Page::LoadGame: return gxt("FES_LOA", "Load Game");
+      case Page::SaveGame: return "SAVE GAME";
       default: return "";
     }
   }
@@ -943,7 +959,7 @@ class Renderer {
   }
   void goBack() {
     if (pageStack.empty()) {
-      if (page == Page::Pause) resumeGame();
+      if (page == Page::Pause || page == Page::SaveGame) resumeGame();
       return;
     }
     page = pageStack.back();
@@ -954,6 +970,103 @@ class Renderer {
   void resumeGame() {
     inMenu = false;
     wantCapture = true;
+  }
+  // ---- save games: 8 slots of plain key=value text, like the original's 8 GTASAsf files ----
+  static constexpr int kSlots = 8;
+  struct SaveData {
+    float x = 0, y = 0, z = 0, heading = 0, camYaw = 0, hours = 12;
+    float health = 100, armour = 0;
+    int money = 0, wanted = 0;
+    std::string zone, when;
+  };
+  static std::string saveDir() {
+    const char* home = std::getenv("HOME");
+    return std::string(home ? home : ".") + "/Library/Application Support/SANative";
+  }
+  static std::string slotPath(int i) { return saveDir() + "/GTASAsf" + std::to_string(i + 1) + ".txt"; }
+  static bool readSlot(int i, SaveData& d) {
+    std::ifstream f(slotPath(i));
+    if (!f) return false;
+    std::string line;
+    bool magic = false;
+    while (std::getline(f, line)) {
+      if (line == "SANATIVE-SAVE 1") magic = true;
+      size_t eq = line.find('=');
+      if (eq == std::string::npos) continue;
+      std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+      float fv = (float)std::atof(v.c_str());
+      if (k == "pos") std::sscanf(v.c_str(), "%f %f %f", &d.x, &d.y, &d.z);
+      else if (k == "heading") d.heading = fv;
+      else if (k == "camyaw") d.camYaw = fv;
+      else if (k == "hours") d.hours = std::fmod(std::max(0.f, fv), 24.f);
+      else if (k == "health") d.health = std::clamp(fv, 0.f, 200.f);
+      else if (k == "armour") d.armour = std::clamp(fv, 0.f, 200.f);
+      else if (k == "money") d.money = std::atoi(v.c_str());
+      else if (k == "wanted") d.wanted = std::clamp(std::atoi(v.c_str()), 0, 6);
+      else if (k == "zone") d.zone = v;
+      else if (k == "when") d.when = v;
+    }
+    // Reject damaged files and positions outside the map.
+    return magic && std::fabs(d.x) <= 3000 && std::fabs(d.y) <= 3000 && d.z > -100 && d.z < 2000;
+  }
+  bool anySave() const {
+    SaveData d;
+    for (int i = 0; i < kSlots; i++)
+      if (readSlot(i, d)) return true;
+    return false;
+  }
+  bool writeSlot(int i) {
+    std::error_code ec;
+    std::filesystem::create_directories(saveDir(), ec);
+    char when[64];
+    std::time_t t = std::time(nullptr);
+    std::strftime(when, sizeof when, "%d %b %Y %H:%M", std::localtime(&t));
+    std::string tmp = slotPath(i) + ".tmp";
+    {
+      std::ofstream f(tmp, std::ios::trunc);
+      if (!f) return false;
+      f << "SANATIVE-SAVE 1\n";
+      f << "pos=" << player.pos.x << " " << player.pos.y << " " << player.pos.z << "\n";
+      f << "heading=" << player.heading << "\ncamyaw=" << cam.yaw << "\nhours=" << clockHours << "\n";
+      f << "health=" << stats.health << "\narmour=" << stats.armour << "\nmoney=" << stats.money << "\nwanted=" << stats.wanted
+        << "\n";
+      f << "zone=" << zoneText << "\nwhen=" << when << "\n";
+      if (!f) return false;
+    }
+    std::filesystem::rename(tmp, slotPath(i), ec);  // atomic replace: a crash never leaves half a save
+    return !ec;
+  }
+  void loadSlot(int i) {
+    SaveData d;
+    if (!readSlot(i, d)) return;
+    newGame();
+    player.pos = {d.x, d.y, d.z + 0.05f};
+    player.heading = d.heading;
+    cam.yaw = d.camYaw;
+    clockHours = d.hours;
+    stats.health = d.health, stats.armour = d.armour, stats.money = d.money, stats.wanted = d.wanted;
+    saveArmed = false;  // loaded on top of the save point: don't reopen the save menu at once
+  }
+  // The save pickup on CJ's front steps (Grove Street), drawn with the game's pickupsave model.
+  static constexpr float kSaveX = 2495.0f, kSaveY = -1688.4f;
+  float saveZ = 0, saveSpin = 0;
+  bool saveArmed = true, saveZKnown = false;
+  void updateSavePoint(float dt) {
+    saveSpin += dt * 2.0f;
+    if (!saveZKnown) {
+      sa::Hit h;
+      float gz;
+      if (groundAt(kSaveX, kSaveY, 40.f, 0.f, h, gz)) saveZ = gz, saveZKnown = true;
+    }
+    if (models[1277].state == 0 && world.defs.count(1277)) loadModel(1277);
+    float dx = player.pos.x - kSaveX, dy = player.pos.y - kSaveY;
+    bool near = !driving && dx * dx + dy * dy < 1.0f && std::fabs(player.pos.z - saveZ) < 1.5f;
+    if (near && saveArmed) {
+      saveArmed = false;
+      openMenu(Page::SaveGame);
+    } else if (!near && dx * dx + dy * dy > 4.0f) {
+      saveArmed = true;
+    }
   }
   void newGame() {
     // A new game starts on Grove Street in front of CJ's house.
@@ -991,7 +1104,16 @@ class Renderer {
         break;
       case Page::StartGame:
         if (i == 0) newGame();
+        if (i == 1) goPage(Page::LoadGame);
         if (i == 2) goBack();
+        break;
+      case Page::LoadGame:
+        if (i == kSlots) goBack();
+        else loadSlot(i);
+        break;
+      case Page::SaveGame:
+        if (i == kSlots) goBack();
+        else if (writeSlot(i)) sel = kSlots;  // the slot now shows this save; Cancel closes
         break;
       case Page::Options:
         if (i == 0) goPage(Page::Display);
@@ -1191,7 +1313,7 @@ class Renderer {
     const char* art = "back8";
     switch (page) {
       case Page::Pause: art = "back2"; break;
-      case Page::StartGame: art = "back3"; break;
+      case Page::StartGame: case Page::LoadGame: case Page::SaveGame: art = "back3"; break;
       case Page::Options: art = "back4"; break;
       case Page::Display: art = "back5"; break;
       case Page::Controls: art = "back6"; break;
@@ -2707,6 +2829,21 @@ class Renderer {
       }
     }
 
+    if (walkMode && saveZKnown) {  // spinning save pickup
+      auto it = models.find(1277);
+      if (it != models.end() && it->second.state == 1) {
+        const GpuModel& gm = it->second;
+        float c = std::cos(saveSpin), sn = std::sin(saveSpin), z = saveZ + 0.7f + 0.08f * std::sin(saveSpin * 1.5f);
+        Mat4 m = {{c, sn, 0, 0, -sn, c, 0, 0, 0, 0, 1, 0, kSaveX, kSaveY, z, 1}};
+        [enc setVertexBuffer:gm.vb offset:0 atIndex:0];
+        for (const GpuSub& sub : gm.subs) {
+          DrawU du;
+          du.model = m;
+          du.flags[2] = du.flags[3] = 0;
+          drawSub(gm, sub, du, false);
+        }
+      }
+    }
     lap(5);
     buildGrass();
     lap(4);
@@ -2882,6 +3019,7 @@ static void stepGame(Renderer& r, const sa::PlayerInput& in, float dt, const sa:
   }
   r.stepProf[0] = ms(ta), ta = Clock::now();
   r.updateZone(dt);
+  r.updateSavePoint(dt);
   r.updateParkedCars(dt);
   r.updateTraffic(dt);
   r.stepProf[1] = ms(ta), ta = Clock::now();
@@ -2973,7 +3111,8 @@ static bool writePng(const std::string& path, const uint8_t* bgra, int w, int h)
 static float gSnapFwd = 0, gSnapStrafe = 0;
 static int gSnapSteps = 120;
 static bool gSnapSprint = false, gSnapWalk = false;
-static bool gSnapCrowd = false, gSnapDrive = false;  // test hooks: peds lined up ahead; start in a car at full throttle
+static bool gSnapCrowd = false, gSnapDrive = false;
+static int gSaveTest = -1;  // test hook: save to this slot after the steps, move away, load it back  // test hooks: peds lined up ahead; start in a car at full throttle
 static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
   MTLTextureDescriptor* cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                 width:w
@@ -3036,6 +3175,24 @@ static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
         for (auto& tc : r.traffic) r.loadModel(tc.car.id);
       }
     }
+  }
+  if (r.walkMode)
+    std::fprintf(stderr, "save point: %s z %.2f, model state %d size %.2f x %.2f x %.2f, menu %s\n", r.saveZKnown ? "placed" : "missing", r.saveZ,
+                 r.models[1277].state, r.models[1277].bmax[0] - r.models[1277].bmin[0], r.models[1277].bmax[1] - r.models[1277].bmin[1],
+                 r.models[1277].bmax[2] - r.models[1277].bmin[2],
+                 r.inMenu ? (r.page == Renderer::Page::SaveGame ? "SAVE GAME open" : "other page open") : "closed");
+  if (gSaveTest >= 0) {
+    sa::V3 before = r.player.pos;
+    float hrs = r.clockHours;
+    r.stats.money = 1234;
+    bool w = r.writeSlot(gSaveTest);
+    r.player.pos = {0, 0, 50};
+    r.stats.money = 0;
+    r.clockHours = 3;
+    r.loadSlot(gSaveTest);
+    std::fprintf(stderr, "savetest: write %s, saved %.2f %.2f %.2f h %.2f, loaded %.2f %.2f %.2f h %.2f money %d\n",
+                 w ? "ok" : "FAILED", before.x, before.y, before.z, hrs, r.player.pos.x, r.player.pos.y, r.player.pos.z,
+                 r.clockHours, r.stats.money);
   }
   auto t0 = Clock::now();
   // Stream until nothing visible is missing.
@@ -3247,6 +3404,10 @@ static void setCapture(bool on) {
     [NSApp terminate:nil];
     return;
   }
+  if (r.inMenu && gCaptured) {  // a menu opened from gameplay (e.g. the save point)
+    setCapture(false);
+    gKeys.clear();
+  }
   if (r.wantCapture) {
     r.wantCapture = false;
     gKeys.clear();
@@ -3432,6 +3593,7 @@ int main(int argc, const char** argv) {
       else if (a == "--steps" && i + 1 < argc) gSnapSteps = std::atoi(argv[++i]);
       else if (a == "--sprint") gSnapSprint = true;
       else if (a == "--crowd") gSnapCrowd = true;
+      else if (a == "--savetest" && i + 1 < argc) gSaveTest = std::atoi(argv[++i]) - 1;
       else if (a == "--drivetest") gSnapDrive = true;
       else if (a == "--walkslow") gSnapWalk = true;
       else if (a == "--player" && i + 2 < argc) playerX = (float)std::atof(argv[++i]), playerY = (float)std::atof(argv[++i]), playerSet = true;
@@ -3477,7 +3639,7 @@ int main(int argc, const char** argv) {
     if (bench) return runBench(*r, bench, snapW, snapH, snapshot);
     if (!menuArg.empty()) {
       static const std::pair<const char*, Renderer::Page> pages[] = {
-          {"title", Renderer::Page::Title},     {"main", Renderer::Page::Main},       {"pause", Renderer::Page::Pause},
+          {"title", Renderer::Page::Title},     {"main", Renderer::Page::Main},       {"pause", Renderer::Page::Pause}, {"load", Renderer::Page::LoadGame}, {"save", Renderer::Page::SaveGame},
           {"start", Renderer::Page::StartGame}, {"options", Renderer::Page::Options}, {"display", Renderer::Page::Display},
           {"controls", Renderer::Page::Controls}, {"map", Renderer::Page::Map},       {"quit", Renderer::Page::ConfirmQuit}};
       for (auto& pg : pages)

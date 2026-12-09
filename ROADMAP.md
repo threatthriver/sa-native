@@ -35,6 +35,10 @@ Order is by visual and playable payoff. `[x]` = done and verified, `[ ]` = not s
   panic gaits, panic spreads to bystanders, dive or run out of the way of a speeding car, knocked
   down by the car; gang members stand their ground and face you; ped-to-ped avoidance (keep right)
   and body separation; traffic brakes for peds on the road
+- [x] Save and load: save pickup (game's pickupsave model) on CJ's front steps opens an 8-slot
+  Save Game page; Start Game > Load Game lists the slots (zone + date). Saves are text files in
+  ~/Library/Application Support/SANative/GTASAsf1-8.txt (position, heading, camera, time, health,
+  armour, money, wanted). Other safehouses still to add.
 - [ ] Grass density and type per ground surface from `plants.dat`, plus trees and bushes from `procobj.dat`
 - [ ] Shoreline fade on water, real shadow maps
 - [ ] Ped variety: load more of the generic ped models (needed for pedestrians anyway)
@@ -47,6 +51,6 @@ Order is by visual and playable payoff. `[x]` = done and verified, `[ ]` = not s
 - [ ] Particles and effects (effects.fxp)
 - [ ] Weather (rain, fog, storms)
 - [ ] Interiors
-- [ ] Save and load (menu pages exist; Load Game is greyed out), audio setup page
+- [ ] Audio setup page; save points at the other safehouses
 - [ ] Mission script VM (main.scm), cutscenes
 - [ ] Gamepad support
