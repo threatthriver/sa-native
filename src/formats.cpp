@@ -582,6 +582,8 @@ bool parseDff(Span s, ModelData& out, bool applyFrames, SkinData* skin, const Ve
   }
   // Vehicles store one wheel (under wheel_rf_dummy); place a copy at every wheel dummy, scaled to the
   // diameter from vehicles.ide. Left-side wheels are turned 180 degrees so the hub faces outwards.
+  // Each copy keeps its vertices relative to the dummy (rotation applied, translation in WheelPart::pivot)
+  // so the renderer can steer, spin and lift it; the bounds use the rest position.
   if (veh && wheelGeom >= 0 && wheelGeom < (int)geoms.size() && geoms[wheelGeom].ok) {
     const RawGeometry& g = geoms[wheelGeom];
     float zmin = 1e30f, zmax = -1e30f;
@@ -593,16 +595,30 @@ bool parseDff(Span s, ModelData& out, bool applyFrames, SkinData* skin, const Ve
       bool left = n[6] == 'l', front = n[7] == 'f';
       float sc = (front ? veh->wheelScaleF : veh->wheelScaleR) / dia;
       if (!(sc > 0)) sc = 1;
+      WheelPart wp;
+      wp.slot = (uint8_t)((front ? 0 : 2) + (left ? 0 : 1));
+      wp.front = front, wp.left = left;
+      xform((int)f, wp.pivot, true);
+      wp.radius = 0.5f * dia * sc;
+      wp.firstSub = (uint32_t)out.subs.size();
+      wp.firstVert = (uint32_t)out.verts.size();
+      if (std::getenv("DFF_DEBUG")) {
+        float ax[3] = {1, 0, 0}, up[3] = {0, 0, 1};
+        xform((int)f, ax, false), xform((int)f, up, false);
+        std::fprintf(stderr, "wheel %s slot %d pivot %.3f %.3f %.3f radius %.3f axle %.3f %.3f %.3f up %.3f %.3f %.3f\n", n.c_str(),
+                     wp.slot, wp.pivot[0], wp.pivot[1], wp.pivot[2], wp.radius, ax[0], ax[1], ax[2], up[0], up[1], up[2]);
+      }
       uint32_t base = (uint32_t)out.verts.size();
       for (Vertex v : g.verts) {
         float p[3] = {v.px * sc, v.py * sc, v.pz * sc}, nn[3] = {v.nx, v.ny, v.nz};
         if (left) p[0] = -p[0], p[1] = -p[1], nn[0] = -nn[0], nn[1] = -nn[1];
-        xform((int)f, p, true);
+        xform((int)f, p, false);  // rotation only: the pivot carries the translation
         xform((int)f, nn, false);
         v.px = p[0], v.py = p[1], v.pz = p[2], v.nx = nn[0], v.ny = nn[1], v.nz = nn[2];
         out.verts.push_back(v);
-        mn[0] = std::min(mn[0], v.px), mn[1] = std::min(mn[1], v.py), mn[2] = std::min(mn[2], v.pz);
-        mx[0] = std::max(mx[0], v.px), mx[1] = std::max(mx[1], v.py), mx[2] = std::max(mx[2], v.pz);
+        float rx = v.px + wp.pivot[0], ry = v.py + wp.pivot[1], rz = v.pz + wp.pivot[2];
+        mn[0] = std::min(mn[0], rx), mn[1] = std::min(mn[1], ry), mn[2] = std::min(mn[2], rz);
+        mx[0] = std::max(mx[0], rx), mx[1] = std::max(mx[1], ry), mx[2] = std::max(mx[2], rz);
       }
       for (size_t m = 0; m < g.mats.size(); m++) {
         if (g.perMat[m].empty()) continue;
@@ -614,6 +630,9 @@ bool parseDff(Span s, ModelData& out, bool applyFrames, SkinData* skin, const Ve
         for (uint32_t i : g.perMat[m]) out.indices.push_back(base + i);
         out.subs.push_back(sm);
       }
+      wp.subCount = (uint32_t)out.subs.size() - wp.firstSub;
+      wp.vertCount = (uint32_t)out.verts.size() - wp.firstVert;
+      out.wheels.push_back(wp);
     }
   }
   (void)wheelFrame;
@@ -684,10 +703,18 @@ bool parseDff(Span s, ModelData& out, bool applyFrames, SkinData* skin, const Ve
   if (out.indices.empty()) return false;
   float r2 = 0;
   for (int k = 0; k < 3; k++) out.center[k] = 0.5f * (mn[k] + mx[k]), out.mn[k] = mn[k], out.mx[k] = mx[k];
-  for (auto& v : out.verts) {
+  size_t bodyVerts = out.wheels.empty() ? out.verts.size() : out.wheels.front().firstVert;
+  for (size_t i = 0; i < bodyVerts; i++) {
+    const Vertex& v = out.verts[i];
     float dx = v.px - out.center[0], dy = v.py - out.center[1], dz = v.pz - out.center[2];
     r2 = std::max(r2, dx * dx + dy * dy + dz * dz);
   }
+  for (const WheelPart& w : out.wheels)
+    for (uint32_t i = w.firstVert; i < w.firstVert + w.vertCount; i++) {
+      const Vertex& v = out.verts[i];
+      float dx = v.px + w.pivot[0] - out.center[0], dy = v.py + w.pivot[1] - out.center[1], dz = v.pz + w.pivot[2] - out.center[2];
+      r2 = std::max(r2, dx * dx + dy * dy + dz * dz);
+    }
   out.radius = std::sqrt(r2);
   return true;
 }

@@ -30,7 +30,7 @@ struct Frame {
 struct Draw {
   float4x4 model;
   float4 matColor;
-  uint4 flags;       // x prelit, y alpha test
+  uint4 flags;       // x prelit, y alpha test, z 1 vehicle paint, w 1 emissive lamp / 2 glow sprite
 };
 
 struct VOut {
@@ -121,6 +121,12 @@ fragment MainOut fmain(VOut in [[stage_in]], constant Frame& f [[buffer(1)]], co
     float3 h = normalize(f.sunDir.xyz + v);
     float spec = pow(saturate(dot(n, h)), 90.0) * f.lightScale.w * smoothstep(0.0, 0.1, f.sunDir.z);
     rgb = mix(rgb, refl, fres) + spec * float3(1.0, 0.95, 0.85) * 0.8;
+  }
+  if (d.flags.w == 1) {
+    rgb = c.rgb;  // lit vehicle lamp: emissive, no sun, shadow or tint
+  } else if (d.flags.w == 2) {
+    rgb = c.rgb * in.col.rgb;  // lamp glow sprite: colour and strength from the vertex
+    c.a *= in.col.a;
   }
   rgb = applyFog(rgb, in.world, f);
   MainOut o;

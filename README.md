@@ -77,6 +77,11 @@ frames a ped doing that at the end of the run (running on up to 30 s until one d
 `tools/selftest.cpp` parses every map file, model and texture. `tools/phystest.cpp` drops the player at
 Grove Street and checks standing, running and jumping against the real collision data. `tools/poptest.cpp`
 checks the vehicle, ped, colour, car-generator, zone and GXT loaders, and that every car model gets its wheels.
+Vehicle visuals hooks (with `--drivetest`): `--drivemodel NAME` drives that model, `--throttle T` / `--steer S` hold
+the inputs (default full throttle, no steer), `--brakeat N` brakes from step N, `--camorbit A` turns the follow camera
+A radians around the car and `--pitch P` tilts it (it only swings back behind the car above 1.5 m/s). `--camtraffic`
+frames the traffic car that steers hardest. Each snapshot prints a `car visuals:` line (traffic braking/steering/lamps,
+player car steer, wheel spin, lights).
 
 ## What is implemented
 - Sound from the game's own files: SFX banks (audio/SFX packages via BankLkup.dat, 16-bit PCM), mixed in

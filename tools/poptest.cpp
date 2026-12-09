@@ -24,7 +24,7 @@ int main(int argc, char** argv) {
   std::printf("LS poor peds %zu (first %s), cars %zu (first %s)\n", peds.size(), peds.empty() ? "" : peds[0].c_str(), cars.size(),
               cars.empty() ? "" : cars[0].c_str());
   // Every car model must parse with its wheels placed (vehicle mode adds one wheel copy per wheel dummy).
-  int carModels = 0, carBad = 0;
+  int carModels = 0, carBad = 0, wheelPartBad = 0;
   for (auto& kv : p.vehicles) {
     if (kv.second.type != "car") continue;
     carModels++;
@@ -34,8 +34,17 @@ int main(int argc, char** argv) {
     if (!img.find(kv.second.model + ".dff", sp) || !sa::parseDff(sp, veh, false, nullptr, &o) ||
         !sa::parseDff(sp, plain, true) || veh.verts.size() <= plain.verts.size())
       carBad++, std::printf("  car %s: wheels missing\n", kv.second.model.c_str());
+    // Separately drawn wheels: one part per dummy, both front wheels steerable, all slots in range.
+    int fronts = 0;
+    bool partsOk = veh.wheels.size() >= 4;
+    for (auto& w : veh.wheels) {
+      fronts += w.front;
+      partsOk = partsOk && w.slot < 4 && w.subCount > 0 && w.vertCount > 0 && w.radius > 0.1f;
+    }
+    if (!partsOk || fronts != 2) wheelPartBad++, std::printf("  car %s: %zu wheel parts, %d front\n", kv.second.model.c_str(), veh.wheels.size(), fronts);
   }
-  std::printf("cars %d, without wheels %d\n", carModels, carBad);
+  std::printf("cars %d, without wheels %d, bad wheel parts %d\n", carModels, carBad, wheelPartBad);
+  if (wheelPartBad > carModels / 20) bad++;
   if (carBad > carModels / 20) bad++;
   if (p.vehicles.size() < 200 || p.handling.size() < 100 || p.peds.size() < 250 || p.carGens.size() < 500 || peds.empty() || cars.empty()) bad++;
   std::printf(bad ? "FAIL\n" : "OK\n");

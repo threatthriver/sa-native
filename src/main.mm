@@ -136,6 +136,9 @@ struct GpuSub {
   bool alphaTest = false, blend = false;
   float color[4];
   uint8_t role = 0;  // vehicles: 1 primary paint, 2 secondary paint
+  int8_t wheel = -1;   // vehicles: index into GpuModel::wheels when this sub belongs to a wheel
+  uint8_t light = 0;   // vehicles: 1 head light, 2 tail light (material colour keys)
+  __strong id<MTLTexture> texOn;  // vehicles: the lit lamp texture (vehiclelightson128) for light subs
 };
 
 struct GpuModel {
@@ -148,6 +151,13 @@ struct GpuModel {
   float minZ = 0;
   float bmin[3] = {0, 0, 0}, bmax[3] = {0, 0, 0};
   bool prelit = false;
+  std::vector<sa::WheelPart> wheels;  // vehicles: separately drawn wheels (pivot, slot, sub range)
+  struct Lamp {
+    float pos[3];
+    float size;
+    uint8_t type;  // 1 head, 2 tail
+  };
+  std::vector<Lamp> lamps;  // vehicles: light material centres, for the night glow
 };
 
 struct LoadJob {
@@ -3425,8 +3435,190 @@ class Renderer {
     auto hit = pop.handling.find(vit->second.handlingId);
     return hit == pop.handling.end() ? kDefault : hit->second;
   }
-  // Wheel animation for cars without physics (traffic); filled in by the vehicle visuals work.
-  void animateWheels(float dt) { (void)dt; }
+  // ---- vehicle visuals: separately drawn wheels and lights ----
+  // How one car's wheels and lamps are drawn this frame.
+  struct CarPose {
+    float steer = 0;                  // front wheel angle (radians, + = left)
+    float spin[4] = {0, 0, 0, 0};     // rolling angle per slot (0 FL, 1 FR, 2 RL, 3 RR), grows driving forward
+    float lift[4] = {0, 0, 0, 0};     // suspension travel per slot (m, + = up)
+    uint8_t lights = 0;               // bit 0 head + tail lamps on, bit 1 braking
+  };
+  // Wheel animation state the traffic AI doesn't keep (by TrafficCar::uid).
+  struct TrafficWheels {
+    float prevSpeed = 0, prevAngle = 0, spinF = 0, spinR = 0, brakeHold = 0;
+    bool seen = false, init = false;
+    CarPose pose;
+  };
+  std::unordered_map<uint32_t, TrafficWheels> trafficWheels;
+  CarPose activePose;
+  float activeSpinF = 0, activeSpinR = 0, activePhysSpin[4] = {0, 0, 0, 0};
+  bool activePhysSpinLive = false, trafficSteerLive = false;
+  static bool headlightHours(float h) { return h < 6.5f || h > 19.5f; }
+  // Rolling radius of the front (or rear) wheels of a loaded model.
+  static float wheelRadius(const GpuModel& gm, bool front) {
+    for (const sa::WheelPart& w : gm.wheels)
+      if (w.front == front) return std::max(0.1f, w.radius);
+    return 0.35f;
+  }
+  // Car-space transform of one wheel: pivot, suspension lift, steer (front wheels), spin about the axle (X).
+  static Mat4 wheelMatrix(const sa::WheelPart& w, const CarPose& p) {
+    float a = w.front ? p.steer : 0.f, b = -p.spin[w.slot & 3];  // forward roll turns the top towards +Y
+    float ca = std::cos(a), sa_ = std::sin(a), cb = std::cos(b), sb = std::sin(b);
+    Mat4 m = {{ca, sa_, 0, 0, -sa_ * cb, ca * cb, sb, 0, sa_ * sb, -ca * sb, cb, 0, w.pivot[0], w.pivot[1],
+               w.pivot[2] + p.lift[w.slot & 3], 1}};
+    return m;
+  }
+  // Fills the wheel and lamp tables of a vehicle model (txdMutex held by the caller).
+  void finishVehicleModel(const sa::ModelData& md, const std::string& txd, GpuModel& gm) {
+    gm.wheels = md.wheels;
+    for (size_t wi = 0; wi < md.wheels.size(); wi++)
+      for (uint32_t s = md.wheels[wi].firstSub; s < md.wheels[wi].firstSub + md.wheels[wi].subCount && s < gm.subs.size(); s++)
+        gm.subs[s].wheel = (int8_t)wi;
+    const GpuTex* on = findTextureLocked(txd, "vehiclelightson128");
+    for (size_t s = 0; s < gm.subs.size() && s < md.subs.size(); s++) {
+      GpuSub& g = gm.subs[s];
+      if (!g.light) continue;
+      g.texOn = on && md.subs[s].texture == "vehiclelights128" ? on->tex : g.tex;
+      // Lamp centres and sizes: the light material's triangles grouped by distance (one material key can
+      // cover lamps on both sides of the car).
+      struct Box {
+        float mn[3], mx[3];
+      };
+      std::vector<Box> boxes;
+      const sa::SubMesh& sm = md.subs[s];
+      for (uint32_t i = sm.firstIndex; i + 2 < sm.firstIndex + sm.indexCount && i + 2 < md.indices.size(); i += 3) {
+        Box t = {{1e30f, 1e30f, 1e30f}, {-1e30f, -1e30f, -1e30f}};
+        for (int c = 0; c < 3; c++) {
+          const sa::Vertex& v = md.verts[md.indices[i + c]];
+          float p[3] = {v.px, v.py, v.pz};
+          for (int k = 0; k < 3; k++) t.mn[k] = std::min(t.mn[k], p[k]), t.mx[k] = std::max(t.mx[k], p[k]);
+        }
+        Box* into = nullptr;
+        for (Box& b : boxes) {
+          bool near = true;
+          for (int k = 0; k < 3; k++) near = near && t.mn[k] < b.mx[k] + 0.2f && t.mx[k] > b.mn[k] - 0.2f;
+          if (near) {
+            into = &b;
+            break;
+          }
+        }
+        if (!into) boxes.push_back(t);
+        else
+          for (int k = 0; k < 3; k++) into->mn[k] = std::min(into->mn[k], t.mn[k]), into->mx[k] = std::max(into->mx[k], t.mx[k]);
+      }
+      for (const Box& b : boxes) {
+        GpuModel::Lamp lp;
+        for (int k = 0; k < 3; k++) lp.pos[k] = 0.5f * (b.mn[k] + b.mx[k]);
+        lp.size = std::clamp(std::max(b.mx[0] - b.mn[0], b.mx[2] - b.mn[2]), 0.12f, 0.45f);
+        lp.type = g.light;
+        bool merged = false;
+        for (auto& o : gm.lamps)
+          if (o.type == lp.type && std::fabs(o.pos[0] - lp.pos[0]) < 0.25f && std::fabs(o.pos[1] - lp.pos[1]) < 0.4f &&
+              std::fabs(o.pos[2] - lp.pos[2]) < 0.25f) {
+            merged = true;
+            break;
+          }
+        if (!merged && gm.lamps.size() < 16) gm.lamps.push_back(lp);
+      }
+    }
+  }
+  // Soft round sprite for lamp glow (white, alpha falls off from the centre), made on first use.
+  __strong id<MTLTexture> glowTex;
+  id<MTLTexture> glowTexture() {
+    if (glowTex) return glowTex;
+    const int n = 64;
+    std::vector<uint8_t> px((size_t)n * n * 4);
+    for (int y = 0; y < n; y++)
+      for (int x = 0; x < n; x++) {
+        float dx = (x + 0.5f) / n * 2 - 1, dy = (y + 0.5f) / n * 2 - 1, r = std::sqrt(dx * dx + dy * dy);
+        float core = std::max(0.f, 1.f - r * 3.f), halo = std::max(0.f, 1.f - r);
+        float a = std::min(1.f, core * 0.9f + halo * halo * 0.55f);
+        uint8_t* p = &px[((size_t)y * n + x) * 4];
+        p[0] = p[1] = p[2] = 255, p[3] = (uint8_t)std::lround(a * 255);
+      }
+    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                 width:n
+                                                                                height:n
+                                                                             mipmapped:NO];
+    glowTex = [device newTextureWithDescriptor:d];
+    [glowTex replaceRegion:MTLRegionMake2D(0, 0, n, n) mipmapLevel:0 withBytes:px.data() bytesPerRow:n * 4];
+    return glowTex;
+  }
+  const CarPose& trafficPose(const TrafficCar& tc) const {
+    static const CarPose kRest;
+    auto it = trafficWheels.find(tc.uid);
+    return it == trafficWheels.end() ? kRest : it->second.pose;
+  }
+  // Wheel spin, steering, suspension and lights for traffic and the player's car (parked cars stay at rest).
+  void animateWheels(float dt) {
+    if (dt <= 0) return;
+    bool night = headlightHours(clockHours);
+    for (auto& kv : trafficWheels) kv.second.seen = false;
+    for (TrafficCar& tc : traffic) {
+      TrafficWheels& tw = trafficWheels[tc.uid];
+      tw.seen = true;
+      auto mit = models.find(tc.car.id);
+      const GpuModel* gm = mit != models.end() && mit->second.state == 1 ? &mit->second : nullptr;
+      float rf = gm ? wheelRadius(*gm, true) : 0.35f, rr = gm ? wheelRadius(*gm, false) : 0.35f;
+      if (!tw.init) tw.prevSpeed = tc.speed, tw.prevAngle = tc.car.angle, tw.init = true;
+      tw.spinF = std::remainder(tw.spinF + tc.speed * dt / rf, 6.2831853f);
+      tw.spinR = std::remainder(tw.spinR + tc.speed * dt / rr, 6.2831853f);
+      tc.wheelSpin = tw.spinR;
+      CarPose& p = tw.pose;
+      p.spin[0] = p.spin[1] = tw.spinF, p.spin[2] = p.spin[3] = tw.spinR;
+      // Steering: the AI's own wheel angle when it sets one, else from the yaw rate (bicycle model).
+      if (tc.steer != 0) trafficSteerLive = true;
+      float want = tc.steer;
+      if (!trafficSteerLive) {
+        float yawRate = std::remainder(tc.car.angle - tw.prevAngle, 6.2831853f) / dt;
+        float wb = 2.7f;
+        if (gm && gm->wheels.size() >= 2) {
+          float yf = -1e9f, yr = 1e9f;
+          for (const sa::WheelPart& w : gm->wheels) yf = std::max(yf, w.pivot[1]), yr = std::min(yr, w.pivot[1]);
+          wb = std::max(1.f, yf - yr);
+        }
+        want = std::fabs(tc.speed) > 0.5f ? std::atan(wb * yawRate / tc.speed) : p.steer;
+        want = std::clamp(want, -0.6f, 0.6f);
+        p.steer += (want - p.steer) * std::min(1.f, 8.f * dt);
+      } else {
+        p.steer = std::clamp(want, -0.7f, 0.7f);
+      }
+      // Brake lights while slowing down or standing (a driver holds the brake at a stop).
+      float accel = (tc.speed - tw.prevSpeed) / dt;
+      if (accel < -1.5f || std::fabs(tc.speed) < 0.3f) tw.brakeHold = 0.3f;
+      else tw.brakeHold = std::max(0.f, tw.brakeHold - dt);
+      p.lights = (night ? 1 : 0) | (tw.brakeHold > 0 ? 2 : 0);
+      tw.prevSpeed = tc.speed, tw.prevAngle = tc.car.angle;
+    }
+    for (auto it = trafficWheels.begin(); it != trafficWheels.end();)
+      if (!it->second.seen) it = trafficWheels.erase(it);
+      else ++it;
+    // The player's car (also while it rolls on after the player got out).
+    if (driving || coasting) {
+      auto mit = models.find(activeCar.defId);
+      const GpuModel* gm = mit != models.end() && mit->second.state == 1 ? &mit->second : nullptr;
+      float rf = gm ? wheelRadius(*gm, true) : 0.35f, rr = gm ? wheelRadius(*gm, false) : 0.35f;
+      for (int k = 0; k < 4; k++)
+        if (activeCar.wheelSpin[k] != activePhysSpin[k]) activePhysSpinLive = true;
+      std::copy(activeCar.wheelSpin, activeCar.wheelSpin + 4, activePhysSpin);
+      activeSpinF = std::remainder(activeSpinF + activeCar.speed * dt / rf, 6.2831853f);
+      activeSpinR = std::remainder(activeSpinR + activeCar.speed * dt / rr, 6.2831853f);
+      CarPose& p = activePose;
+      for (int k = 0; k < 4; k++) {
+        p.spin[k] = activePhysSpinLive ? activeCar.wheelSpin[k] : (k < 2 ? activeSpinF : activeSpinR);
+        p.lift[k] = std::clamp(activeCar.wheelOffset[k], -0.3f, 0.3f);
+      }
+      p.steer = activeCar.steerAngle;
+      p.lights = 0;
+      if (driving) {
+        bool braking = (lastVehIn.throttle < -0.05f && activeCar.speed > 0.5f) || lastVehIn.handbrake;
+        p.lights = (night ? 1 : 0) | (braking ? 2 : 0);
+      }
+    } else {
+      activePose = CarPose{};
+      activeSpinF = activeSpinR = 0;
+    }
+  }
   // Turns the driverless activeCar back into an ordinary parked car.
   void parkActiveCar() {
     ParkedCar pc;
@@ -4306,11 +4498,14 @@ class Renderer {
         auto is = [&](int R, int G, int B) { return r == R && gg == G && b == B; };
         if (is(60, 255, 0) || is(0, 255, 255)) g.role = 1;
         else if (is(255, 0, 175) || is(255, 0, 255)) g.role = 2;
-        else if (is(255, 175, 0) || is(0, 255, 200) || is(185, 255, 0) || is(255, 60, 0))
+        else if (is(255, 175, 0) || is(0, 255, 200) || is(185, 255, 0) || is(255, 60, 0)) {
           g.color[0] = g.color[1] = g.color[2] = 1;
+          g.light = is(255, 175, 0) || is(0, 255, 200) ? 1 : 2;
+        }
       }
       gm.subs.push_back(g);
     }
+    if (veh) finishVehicleModel(md, txd, gm);
     if (mdOut) *mdOut = std::move(md);
     gm.state = 1;
     return true;
@@ -4477,21 +4672,50 @@ class Renderer {
                   in.pos[0], in.pos[1], in.pos[2], 1}};
       cast(gm, mm, gm.vb);
     }
-    auto carCast = [&](const ParkedCar& pc) {
+    // Cars: like cast(), but each wheel sub uses its wheel's transform.
+    auto castCar = [&](const GpuModel& gm, const Mat4& carM, const CarPose& pose) {
+      DrawU du;
+      du.model = carM;
+      int curWheel = -1;
+      [se setVertexBuffer:gm.vb offset:0 atIndex:0];
+      [se setVertexBytes:&du length:sizeof du atIndex:2];
+      for (const GpuSub& sub : gm.subs) {
+        if (sub.blend) continue;
+        int w = sub.wheel >= 0 && sub.wheel < (int)gm.wheels.size() ? sub.wheel : -1;
+        if (w != curWheel) {
+          du.model = w >= 0 ? mul(carM, wheelMatrix(gm.wheels[w], pose)) : carM;
+          [se setVertexBytes:&du length:sizeof du atIndex:2];
+          curWheel = w;
+        }
+        id<MTLRenderPipelineState> want = sub.alphaTest ? shadowCastAlphaPso : shadowCastPso;
+        if (want != curPso) [se setRenderPipelineState:want], curPso = want;
+        if (sub.alphaTest) {
+          [se setFragmentTexture:sub.tex atIndex:0];
+          [se setFragmentSamplerState:samplers[sub.sampler] atIndex:0];
+        }
+        [se drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                       indexCount:sub.count
+                        indexType:MTLIndexTypeUInt32
+                      indexBuffer:gm.ib
+                indexBufferOffset:(NSUInteger)sub.first * 4];
+      }
+    };
+    static const CarPose kRestPose;
+    auto carCast = [&](const ParkedCar& pc, const CarPose& pose) {
       auto it = models.find(pc.id);
       if (it == models.end() || it->second.state != 1 || !inFootprint(pc.pos[0], pc.pos[1], pc.pos[2], 4.f)) return;
       float cc = std::cos(pc.angle), ss = std::sin(pc.angle);
       Mat4 mm = {{cc, ss, 0, 0, -ss, cc, 0, 0, 0, 0, 1, 0, pc.pos[0], pc.pos[1], pc.pos[2], 1}};
-      cast(it->second, mm, it->second.vb);
+      castCar(it->second, mm, pose);
     };
-    for (auto& kv : parked) carCast(kv.second);
-    for (auto& tc : traffic) carCast(tc.car);
+    for (auto& kv : parked) carCast(kv.second, kRestPose);
+    for (auto& tc : traffic) carCast(tc.car, trafficPose(tc));
     if (driving || coasting) {
       auto it = models.find(activeCar.defId);
       if (it != models.end() && it->second.state == 1) {
         Mat4 mm;
         activeCar.modelMatrix(mm.m);
-        cast(it->second, mm, it->second.vb);
+        castCar(it->second, mm, activePose);
       }
     }
     auto charCast = [&](const CharInstance& ci, const sa::V3& pos, float heading) {
@@ -4676,6 +4900,7 @@ class Renderer {
       const ParkedCar* car;
       size_t sub;
       float dist;
+      const CarPose* pose;
     };
     std::vector<CarBlend> carBlended;
     auto carMatrix = [](const ParkedCar& pc) {
@@ -4683,16 +4908,66 @@ class Renderer {
       Mat4 m = {{c, s, 0, 0, -s, c, 0, 0, 0, 0, 1, 0, pc.pos[0], pc.pos[1], pc.pos[2], 1}};
       return m;
     };
-    auto drawCarSub = [&](const ParkedCar& pc, const GpuModel& gm, const GpuSub& sub, bool blend) {
+    static const CarPose kRestPose;
+    // One sub of a car: wheels get their own transform, lamps glow (lit texture, no shading) when on.
+    auto drawVehSub = [&](const Mat4& carM, const float (*col)[4], const CarPose& pose, const GpuModel& gm, const GpuSub& sub,
+                          bool blend) {
       DrawU du;
-      du.model = carMatrix(pc);
+      du.model = sub.wheel >= 0 && sub.wheel < (int)gm.wheels.size() ? mul(carM, wheelMatrix(gm.wheels[sub.wheel], pose)) : carM;
       du.flags[2] = 1, du.flags[3] = 0;  // vehicle paint shading
       GpuSub tinted = sub;
-      if (sub.role) std::copy(pc.col[sub.role - 1], pc.col[sub.role - 1] + 3, tinted.color);
+      if (sub.role) std::copy(col[sub.role - 1], col[sub.role - 1] + 3, tinted.color);
+      bool lit = sub.light == 1 ? (pose.lights & 1) : sub.light == 2 ? (pose.lights & 3) : false;
+      if (lit) {
+        float k = sub.light == 2 ? ((pose.lights & 2) ? 1.0f : 0.72f) : 1.0f;  // brake lamps outshine tail lamps
+        tinted.tex = sub.texOn ? sub.texOn : sub.tex;
+        tinted.color[0] *= k, tinted.color[1] *= k, tinted.color[2] *= k;
+        du.flags[2] = 0, du.flags[3] = 1;  // emissive
+      }
       drawSub(gm, tinted, du, blend);
     };
+    auto drawCarSub = [&](const ParkedCar& pc, const CarPose& pose, const GpuModel& gm, const GpuSub& sub, bool blend) {
+      drawVehSub(carMatrix(pc), pc.col, pose, gm, sub, blend);
+    };
+    // Night glow sprites at lit lamps, gathered while drawing and drawn with the blended geometry.
+    std::vector<sa::Vertex> lampGlow;
+    auto addLampGlow = [&](const Mat4& carM, const GpuModel& gm, const CarPose& pose) {
+      if (!(pose.lights & 3) || gm.lamps.empty()) return;
+      float rt[3], up[3], fw[3];
+      cam.basis(fw, rt, up);
+      for (const GpuModel::Lamp& lp : gm.lamps) {
+        bool head = lp.type == 1;
+        if (head && !(pose.lights & 1)) continue;
+        bool brake = !head && (pose.lights & 2);
+        float w[3], dir[3];
+        for (int k = 0; k < 3; k++) {
+          w[k] = carM.m[k] * lp.pos[0] + carM.m[4 + k] * lp.pos[1] + carM.m[8 + k] * lp.pos[2] + carM.m[12 + k];
+          dir[k] = carM.m[4 + k] * (head ? 1.f : -1.f);
+        }
+        float tc[3] = {cam.pos[0] - w[0], cam.pos[1] - w[1], cam.pos[2] - w[2]};
+        float d = std::sqrt(tc[0] * tc[0] + tc[1] * tc[1] + tc[2] * tc[2]);
+        if (d < 0.5f || d > 120.f) continue;
+        float facing = (tc[0] * dir[0] + tc[1] * dir[1] + tc[2] * dir[2]) / d;
+        float vis = std::clamp((facing + 0.15f) / 0.6f, 0.f, 1.f);
+        if (vis <= 0.01f) continue;
+        float night = std::clamp(1.2f - atmos.day * 1.5f, 0.f, 1.f);  // only a faint flare by day (brakes)
+        float a = vis * std::max(night, brake ? 0.25f : 0.f) * (brake ? 0.75f : head ? 0.8f : 0.45f);
+        if (a <= 0.01f) continue;
+        float rad = lp.size * (head ? 2.0f : 1.5f) * (brake ? 1.2f : 1.f);
+        uint8_t r = 255, g = head ? 244 : 30, b = head ? 214 : 18, al = (uint8_t)std::lround(a * 255);
+        for (int k = 0; k < 3; k++) w[k] += tc[k] / d * 0.15f;  // pull towards the camera out of the lens
+        sa::Vertex q[4];
+        for (int i = 0; i < 4; i++) {
+          float sx = (i & 1) ? 1.f : -1.f, sy = (i & 2) ? 1.f : -1.f;
+          q[i] = sa::Vertex{w[0] + (rt[0] * sx + up[0] * sy) * rad, w[1] + (rt[1] * sx + up[1] * sy) * rad,
+                            w[2] + (rt[2] * sx + up[2] * sy) * rad, 0, 0, 1, (i & 1) ? 1.f : 0.f, (i & 2) ? 1.f : 0.f, r, g, b, al};
+        }
+        const int tri[6] = {0, 1, 2, 2, 1, 3};
+        for (int t : tri) lampGlow.push_back(q[t]);
+      }
+    };
     if (walkMode) {
-      auto drawCar = [&](const ParkedCar& pc) {
+      auto drawCar = [&](const ParkedCar& pc, const CarPose& pose) {
         GpuModel& gm = models[pc.id];
         if (gm.state != 1) return;
         float dx = pc.pos[0] - cam.pos[0], dy = pc.pos[1] - cam.pos[1];
@@ -4702,15 +4977,16 @@ class Renderer {
         if (dx * fw[0] + dy * fw[1] < -6.f) return;
         [enc setVertexBuffer:gm.vb offset:0 atIndex:0];
         for (size_t si = 0; si < gm.subs.size(); si++) {
-          if (gm.subs[si].blend) carBlended.push_back({&pc, si, dist});
-          else drawCarSub(pc, gm, gm.subs[si], false);
+          if (gm.subs[si].blend) carBlended.push_back({&pc, si, dist, &pose});
+          else drawCarSub(pc, pose, gm, gm.subs[si], false);
         }
+        addLampGlow(carMatrix(pc), gm, pose);
       };
       for (auto& kv : parked) {
         if (!kv.second.placed && models[kv.second.id].state == 1) settleCar(kv.second, models[kv.second.id]);
-        drawCar(kv.second);
+        drawCar(kv.second, kRestPose);
       }
-      for (auto& tc : traffic) drawCar(tc.car);
+      for (auto& tc : traffic) drawCar(tc.car, trafficPose(tc));
       if (driving || coasting) {
         auto it = models.find(activeCar.defId);
         if (it != models.end() && it->second.state == 1) {
@@ -4721,13 +4997,9 @@ class Renderer {
           for (size_t si = 0; si < gm.subs.size(); si++) {
             const GpuSub& sub = gm.subs[si];
             if (sub.blend) continue;
-            DrawU du;
-            du.model = m;
-            du.flags[2] = 1, du.flags[3] = 0;
-            GpuSub tinted = sub;
-            if (sub.role) std::copy(activeCar.col[sub.role - 1], activeCar.col[sub.role - 1] + 3, tinted.color);
-            drawSub(gm, tinted, du, false);
+            drawVehSub(m, activeCar.col, activePose, gm, sub, false);
           }
+          addLampGlow(m, gm, activePose);
         }
       }
     }
@@ -4839,7 +5111,7 @@ class Renderer {
     for (auto& b : carBlended) {
       const GpuModel& gm = models[b.car->id];
       [enc setVertexBuffer:gm.vb offset:0 atIndex:0];
-      drawCarSub(*b.car, gm, gm.subs[b.sub], true);
+      drawCarSub(*b.car, *b.pose, gm, gm.subs[b.sub], true);
     }
     if (walkMode && (driving || coasting)) {
       auto it = models.find(activeCar.defId);
@@ -4851,13 +5123,25 @@ class Renderer {
         for (size_t si = 0; si < gm.subs.size(); si++) {
           const GpuSub& sub = gm.subs[si];
           if (!sub.blend) continue;
-          DrawU du;
-          du.model = m;
-          du.flags[2] = 1, du.flags[3] = 0;
-          GpuSub tinted = sub;
-          if (sub.role) std::copy(activeCar.col[sub.role - 1], activeCar.col[sub.role - 1] + 3, tinted.color);
-          drawSub(gm, tinted, du, true);
+          drawVehSub(m, activeCar.col, activePose, gm, sub, true);
         }
+      }
+    }
+    if (!lampGlow.empty()) {
+      DrawU du;
+      du.model = {{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};
+      du.matColor[0] = du.matColor[1] = du.matColor[2] = du.matColor[3] = 1;
+      du.flags[0] = du.flags[1] = du.flags[2] = 0, du.flags[3] = 2;  // glow sprite: texture alpha x vertex colour
+      [enc setVertexBytes:&du length:sizeof du atIndex:2];
+      [enc setFragmentBytes:&du length:sizeof du atIndex:2];
+      [enc setFragmentTexture:glowTexture() atIndex:0];
+      [enc setFragmentSamplerState:samplers[0] atIndex:0];
+      const size_t perDraw = 4096 / (sizeof(sa::Vertex) * 6) * 6;  // setVertexBytes takes up to 4 KB
+      for (size_t i = 0; i < lampGlow.size(); i += perDraw) {
+        size_t n = std::min(perDraw, lampGlow.size() - i);
+        [enc setVertexBytes:lampGlow.data() + i length:n * sizeof(sa::Vertex) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:n];
+        draws++;
       }
     }
     lap(5);
@@ -5053,6 +5337,12 @@ static std::vector<int> gSnapKeyF;
 static std::string gAudioOut;  // test hook: write the sound of the scripted run to this WAV
 static bool gSnapHorn = false;  // hold the horn from step 150 (with --drivetest)
 static std::string gPedCam;     // --pedcam kerb|chat|cross|pause|walk: frame a ped doing that
+// Vehicle visuals test hooks (with --drivetest): car model, held throttle/steer, brake from a step,
+// camera turned around the car and pitched (the follow camera only swings behind above 1.5 m/s).
+static std::string gSnapDriveModel;
+static float gSnapThrottle = 1, gSnapSteer = 0, gSnapCamOrbit = 0, gSnapPitch = -100;
+static int gSnapBrakeAt = -1;
+static bool gSnapCamTraffic = false;  // --camtraffic: frame the traffic car steering hardest
 static void writeWav(const std::string& path, const std::vector<float>& st, int rate) {
   FILE* f = std::fopen(path.c_str(), "wb");
   if (!f) return;
@@ -5129,6 +5419,30 @@ static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
           break;
         }
       }
+      if (i == 120 && gSnapDrive && !gSnapDriveModel.empty()) {  // --drivemodel: drive this car instead
+        auto f = r.pop.vehicleByName.find(gSnapDriveModel);
+        if (f != r.pop.vehicleByName.end()) {
+          r.loadModel(f->second);
+          const GpuModel& gm = r.models[f->second];
+          if (gm.state == 1) {
+            r.activeCar = sa::VehicleState();
+            r.activeCar.defId = f->second;
+            r.activeCar.pos = r.player.pos;
+            r.activeCar.angle = r.cam.yaw - 1.5707963f;
+            r.activeCar.minZ = gm.minZ;
+            r.activeCar.halfW = std::max(0.6f, 0.5f * (gm.bmax[0] - gm.bmin[0]));
+            r.activeCar.halfL = std::max(1.2f, 0.5f * (gm.bmax[1] - gm.bmin[1]));
+            r.activeCar.grounded = true;
+            r.pickCarColours(f->second, 7, r.activeCar.col);
+            r.driving = true;
+          }
+        }
+        std::fprintf(stderr, "drivemodel %s: %s\n", gSnapDriveModel.c_str(), r.driving && r.activeCar.defId == (f == r.pop.vehicleByName.end() ? -1 : f->second) ? "driving" : "NOT FOUND");
+      }
+      if (i == 120 && gSnapDrive) {
+        r.cam.yaw += gSnapCamOrbit;
+        if (gSnapPitch > -50) r.cam.pitch = gSnapPitch;
+      }
       if (i == 120 && gSnapCrowd) {  // line peds up on the player's path, facing him
         float fx = std::cos(r.cam.yaw), fy = std::sin(r.cam.yaw), d0 = gSnapDrive ? 14.f : 4.f;
         for (size_t k = 0; k < r.peds.size() && k < 4; k++) {
@@ -5153,7 +5467,8 @@ static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
                        r.player.pos.y, r.player.pos.z, r.activeCar.pos.x, r.activeCar.pos.y, r.activeCar.pos.z, r.activeCar.speed);
         }
       sa::VehicleInput full;
-      full.throttle = 1;
+      full.throttle = gSnapBrakeAt >= 0 && i >= gSnapBrakeAt ? -1.f : gSnapThrottle;
+      full.steer = gSnapSteer;
       r.hornHeld = gSnapHorn && r.driving && i >= 150 && i < 200;
       stepGame(r, idle, 1 / 60.f, r.driving && gSnapDrive ? &full : nullptr);
       if (audio) {
@@ -5180,6 +5495,36 @@ static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
                  a.feet, a.pedFeet, a.engines, a.horn, a.crash, a.pain, a.doors, a.skid, a.tunes, r.radio.station(),
                  r.radio.hasOwnMusic(r.radio.station()) ? "own music" : "BEATS fallback", r.mixer.musicSeconds(),
                  r.mixer.activeVoices());
+  }
+  if (r.walkMode && gSnapCamTraffic && !r.traffic.empty()) {
+    // --camtraffic: look at the traffic car steering hardest (front-left quarter, 7 m away).
+    const TrafficCar* best = nullptr;
+    for (auto& tc : r.traffic)
+      if (!best || std::fabs(r.trafficPose(tc).steer) > std::fabs(r.trafficPose(*best).steer)) best = &tc;
+    float a = best->car.angle, c = std::cos(a), s = std::sin(a), lx = -4.5f, ly = 5.f;
+    float px = best->car.pos[0] + c * lx - s * ly, py = best->car.pos[1] + s * lx + c * ly;
+    float dx = best->car.pos[0] - px, dy = best->car.pos[1] - py;
+    r.cam.pos[0] = px, r.cam.pos[1] = py, r.cam.pos[2] = best->car.pos[2] + 2.0f;
+    r.cam.yaw = std::atan2(dy, dx);
+    r.cam.pitch = -std::atan2(2.0f, std::sqrt(dx * dx + dy * dy));
+    std::fprintf(stderr, "camtraffic: car %u model %d speed %.1f steer %.2f lights %d\n", best->uid, best->car.id, best->speed,
+                 r.trafficPose(*best).steer, r.trafficPose(*best).lights);
+  }
+  if (r.walkMode) {
+    int braking = 0, steering = 0, lit = 0;
+    float maxSteer = 0;
+    for (auto& tc : r.traffic) {
+      const Renderer::CarPose& p = r.trafficPose(tc);
+      braking += (p.lights & 2) != 0, steering += std::fabs(p.steer) > 0.05f, lit += (p.lights & 1) != 0;
+      maxSteer = std::max(maxSteer, std::fabs(p.steer));
+    }
+    const Renderer::CarPose& ap = r.activePose;
+    std::fprintf(stderr,
+                 "car visuals: traffic %zu (%d braking, %d steering up to %.2f rad%s, %d lamps on); player car %s speed %.1f steer %.2f "
+                 "spin %.2f/%.2f lift %.2f lights %d (%s spin)\n",
+                 r.traffic.size(), braking, steering, maxSteer, r.trafficSteerLive ? " from AI" : " from yaw rate", lit,
+                 r.driving ? "driven" : (r.coasting ? "coasting" : "none"), r.activeCar.speed, ap.steer, ap.spin[0], ap.spin[2], ap.lift[0],
+                 ap.lights, r.activePhysSpinLive ? "physics" : "display");
   }
   if (gTrafficLog) r.trafficSim.report();
   if (r.trafficSim.trace) std::fclose(r.trafficSim.trace), r.trafficSim.trace = nullptr;
@@ -5666,6 +6011,13 @@ int main(int argc, const char** argv) {
       else if (a == "--keyf" && i + 1 < argc) gSnapKeyF.push_back(std::atoi(argv[++i]));
       else if (a == "--audio" && i + 1 < argc) gAudioOut = argv[++i];
       else if (a == "--horn") gSnapHorn = true;
+      else if (a == "--drivemodel" && i + 1 < argc) gSnapDriveModel = sa::lower(argv[++i]);
+      else if (a == "--throttle" && i + 1 < argc) gSnapThrottle = (float)std::atof(argv[++i]);
+      else if (a == "--steer" && i + 1 < argc) gSnapSteer = (float)std::atof(argv[++i]);
+      else if (a == "--brakeat" && i + 1 < argc) gSnapBrakeAt = std::atoi(argv[++i]);
+      else if (a == "--camorbit" && i + 1 < argc) gSnapCamOrbit = (float)std::atof(argv[++i]);
+      else if (a == "--pitch" && i + 1 < argc) gSnapPitch = (float)std::atof(argv[++i]);
+      else if (a == "--camtraffic") gSnapCamTraffic = true;
       else if (a == "--walkslow") gSnapWalk = true;
       else if (a == "--player" && i + 2 < argc) playerX = (float)std::atof(argv[++i]), playerY = (float)std::atof(argv[++i]), playerSet = true;
       else if (a == "--yaw" && i + 1 < argc) yawArg = (float)std::atof(argv[++i]), yawSet = true;
