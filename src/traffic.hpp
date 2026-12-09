@@ -94,6 +94,9 @@ struct TrafficStats {
   long parkedOverlapFrames = 0;
   int redViolations = 0, redStops = 0, junctions = 0;
   int spawns = 0, despawns = 0, despawnsInView = 0, lostCars = 0, deadEnds = 0;
+  float viewDespawnMinDist = 1e9f;
+  long playerYieldFrames = 0;  // traffic braking for the player's car
+  float playerMinGap = 1e9f;
   double speedSum = 0;
   long speedN = 0;
   float speedMax = 0;
@@ -152,7 +155,7 @@ class TrafficSim {
   std::vector<std::pair<uint32_t, uint32_t>> overlapSeen_;
   long frame_ = 0;
   float densityX_ = 1e9f, densityY_ = 1e9f;
-  int densityNodes_ = 0;
+  float densityRoad_ = 0;  // metres of drivable road within 150 m of the player
 
   bool drivable(const PathNode& n) const;
   bool segment(uint16_t aA, uint16_t aN, uint16_t bA, uint16_t bN, SegInfo& si) const;

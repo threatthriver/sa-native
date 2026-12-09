@@ -426,7 +426,11 @@ void TrafficSim::buildPath(TrafficAgent& a) {
   for (TrafficCrossing& cr : a.crossings) {
     int f = cr.first, l = cr.last;
     const TrafficNode& nf = a.route[f];
-    float sd = std::clamp(crossHalf(nf, ux[f], uy[f], &N(f - 1), f + 1 < K ? &a.route[f + 1] : nullptr) + 1.0f, 3.5f, 15.f);
+    cr.light = N(f - 1).light;
+    if (!cr.light && f - 2 >= -1 && std::hypot(N(f - 1).x - nf.x, N(f - 1).y - nf.y) < 12.f) cr.light = N(f - 2).light;
+    // Stop line: clear of the crossing road; at signals also clear of the pedestrian crossing
+    // (seen ~5-9 m from the node on 1+1 lane streets downtown).
+    float sd = std::clamp(crossHalf(nf, ux[f], uy[f], &N(f - 1), f + 1 < K ? &a.route[f + 1] : nullptr) + (cr.light ? 4.0f : 1.5f), 3.5f, 16.f);
     float tx, ty;
     tin(f, tx, ty);
     cr.stopS = a.tinS[f] + (nf.x - tx) * ux[f] + (nf.y - ty) * uy[f] - sd;
@@ -435,8 +439,6 @@ void TrafficSim::buildPath(TrafficAgent& a) {
     float ed = crossHalf(nl, eux, euy, l + 1 < K ? &a.route[l + 1] : nullptr, &N(l - 1)) + 0.5f;
     tout(l, tx, ty);
     cr.exitS = a.toutS[l] + ed - ((tx - nl.x) * eux + (ty - nl.y) * euy);
-    cr.light = N(f - 1).light;
-    if (!cr.light && f - 2 >= -1 && std::hypot(N(f - 1).x - nf.x, N(f - 1).y - nf.y) < 12.f) cr.light = N(f - 2).light;
   }
 }
 
@@ -663,13 +665,20 @@ void TrafficSim::forget(TrafficAgent& a) {
 
 int TrafficSim::targetCount(float hours, float px, float py) {
   if (std::hypot(px - densityX_, py - densityY_) > 25.f) {
-    densityX_ = px, densityY_ = py, densityNodes_ = 0;
+    densityX_ = px, densityY_ = py, densityRoad_ = 0;
     int ax0 = RoadPaths::areaAt(px - 150, py - 150), ax1 = RoadPaths::areaAt(px + 150, py + 150);
     for (int iy = ax0 / 8; iy <= ax1 / 8; iy++)
       for (int ix = ax0 % 8; ix <= ax1 % 8; ix++) {
         const PathArea& ar = paths_->area(iy * 8 + ix);
-        for (const PathNode& n : ar.vehNodes)
-          if (drivable(n) && sq(n.x - px) + sq(n.y - py) < 150.f * 150.f) densityNodes_++;
+        for (const PathNode& n : ar.vehNodes) {
+          if (!drivable(n) || sq(n.x - px) + sq(n.y - py) > 150.f * 150.f) continue;
+          for (int l = 0; l < n.linkCount && (size_t)n.linkId + l < ar.links.size(); l++) {  // half of each road from here
+            PathLink lk = ar.links[n.linkId + l];
+            if (!paths_->validVehNode(lk.area, lk.node)) continue;
+            const PathNode& m = paths_->getVehNode(lk.area, lk.node);
+            if (drivable(m)) densityRoad_ += 0.5f * std::hypot(m.x - n.x, m.y - n.y);
+          }
+        }
       }
   }
   // Busy in the rush hours, quiet at night.
@@ -678,9 +687,9 @@ int TrafficSim::targetCount(float hours, float px, float py) {
   float h = std::fmod(std::max(0.f, hours), 24.f);
   int hi = (int)h;
   float byHour = kByHour[hi] + (kByHour[hi + 1] - kByHour[hi]) * (h - hi);
-  float local = std::clamp(densityNodes_ / 110.f, 0.3f, 1.1f);
+  float local = std::clamp(densityRoad_ / 1500.f, 0.3f, 1.1f);  // Grove Street: ~1500 m of road
   int n = (int)std::lround(18.f * byHour * local);
-  if (logOn && frame_ % 600 == 1) std::fprintf(stderr, "traffic density: %d road nodes within 150 m, hour %.1f, target %d cars\n", densityNodes_, h, n);
+  if (logOn && frame_ % 600 == 1) std::fprintf(stderr, "traffic density: %.0f m of road within 150 m, hour %.1f, target %d cars\n", densityRoad_, h, n);
   return n;
 }
 
@@ -787,12 +796,19 @@ bool TrafficSim::trySpawn(const TrafficView& view, bool initial, const std::vect
         if (g < c->speed * 1.6f + 6.f || c->speed > v0 + 3.f) cutIn = true;
       }
       if (cutIn) continue;
+      bool inJunction = false;
       for (const TrafficCrossing& cr : a.crossings) {
         float dStop = cr.stopS - (a.pathS + a.halfL);
-        if (dStop < 0) continue;
-        if (cr.light && RoadPaths::lightFor(cr.light, t) != RoadPaths::kGreen) v0 = std::min(v0, std::sqrt(2 * 2.f * std::max(0.f, dStop - 2)));
+        if (a.pathS - a.halfL > cr.exitS) continue;
+        if (dStop < 1.f) {  // never start inside a junction
+          inJunction = true;
+          break;
+        }
+        // Arrive slowly enough to stop there: the way may not be free.
+        v0 = std::min(v0, std::sqrt(2 * 2.f * std::max(0.f, dStop - 2)));
         break;
       }
+      if (inJunction) continue;
       for (const TrafficPathPt& p : a.path)
         if (p.s > a.pathS && p.s < a.pathS + 40.f && p.curv > 1e-4f)
           v0 = std::min(v0, std::sqrt(sq(std::sqrt(a.latAccel / p.curv)) + 2 * 2.f * (p.s - a.pathS)));
@@ -810,7 +826,7 @@ bool TrafficSim::shouldDespawn(const TrafficAgent& a, const TrafficView& v) {
   bool go = d > 260.f || (d > 155.f && !vis) || ((a.lost || a.atDeadEnd || a.stillT > 60.f) && !vis && d > 25.f);
   if (go) {
     stats.despawns++;
-    if (vis) stats.despawnsInView++;
+    if (vis) stats.despawnsInView++, stats.viewDespawnMinDist = std::min(stats.viewDespawnMinDist, d);
   }
   return go;
 }
@@ -899,6 +915,10 @@ void TrafficSim::stepCar(TrafficAgent& a, const std::vector<TrafficAgent*>& cars
     // gap is far below its wish.
     if (gap > s0 + 0.5f) aI = std::max(aI, -std::max(kComfortBrake, 1.5f * sq(std::max(0.f, v - vl)) / (2 * (gap - s0)) + 0.5f));
     if (aI < aCmd) aCmd = aI, a.why = 2;
+    if (logOn && leadKind == 2) {  // the player's car is in our way
+      stats.playerYieldFrames += aI < 0;
+      stats.playerMinGap = std::min(stats.playerMinGap, gap);
+    }
   }
   // Junctions: traffic lights, then first come first served for ways that cross. The next two
   // junctions are handled, so one right after another is claimed before reaching it.
@@ -1077,12 +1097,15 @@ void TrafficSim::step(std::vector<TrafficAgent*>& cars, const std::vector<Traffi
 void TrafficSim::report() const {
   const TrafficStats& s = stats;
   double fr = std::max<long>(1, s.frames);
-  std::fprintf(stderr, "trafficlog: %ld frames, cars avg %.1f max %d; spawns %d, despawns %d (%d while in the view cone), lost %d, dead ends %d\n",
-               s.frames, s.carFrames / fr, s.maxCars, s.spawns, s.despawns, s.despawnsInView, s.lostCars, s.deadEnds);
+  std::fprintf(stderr, "trafficlog: %ld frames, cars avg %.1f max %d; spawns %d, despawns %d (%d inside the view cone, nearest %.0f m), lost %d, dead ends %d\n",
+               s.frames, s.carFrames / fr, s.maxCars, s.spawns, s.despawns, s.despawnsInView, s.despawnsInView ? s.viewDespawnMinDist : 0.f,
+               s.lostCars, s.deadEnds);
   std::fprintf(stderr, "trafficlog lanes: lateral error from the lane line mean %.2f m (straights %.2f m), max %.2f m\n",
                s.latN ? s.latSum / s.latN : 0.0, s.latStraightN ? s.latStraightSum / s.latStraightN : 0.0, s.latMax);
   std::fprintf(stderr, "trafficlog gaps: min bumper gap %.2f m, overlaps %ld car-frames (%d pairs); with the player's car %ld, with parked cars %ld\n",
                s.minGap > 1e8f ? -1.f : s.minGap, s.overlapFrames, s.overlapPairs, s.playerOverlapFrames, s.parkedOverlapFrames);
+  std::fprintf(stderr, "trafficlog player car: in a car's way %ld car-frames (braking for it), closest bumper gap %.2f m\n", s.playerYieldFrames,
+               s.playerMinGap > 1e8f ? -1.f : s.playerMinGap);
   std::fprintf(stderr, "trafficlog junctions: %d passed, red-light violations %d, stops at red %d\n", s.junctions, s.redViolations, s.redStops);
   std::fprintf(stderr, "trafficlog speeds: mean %.1f m/s (%.0f km/h) while moving, max %.1f m/s; max lateral accel %.2f m/s2, max braking %.2f m/s2, hard-brake car-frames %ld\n",
                s.speedN ? s.speedSum / s.speedN : 0.0, s.speedN ? s.speedSum / s.speedN * 3.6 : 0.0, s.speedMax, s.maxLatAcc, s.maxDecel,
