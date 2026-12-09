@@ -67,6 +67,16 @@ struct TrafficAgent {
   bool atDeadEnd = false;
   bool redStopCounted = false;
   uint8_t why = 0;  // what limits the speed now: 0 road, 1 curve, 2 car/person ahead, 3 stop line, 4 lost
+  // Going round a car parked or left in the lane: sideways shift (+ = left) over path s0..s1.
+  float passOff = 0, passS0 = 0, passS1 = 0, passUp = 7, passWait = 0;
+};
+
+// The nearest thing in a car's way.
+struct TrafficLead {
+  float gap = 1e9f, vl = 0, s0 = 2.5f, rearS = 1e9f;  // bumper gap, its speed along our way, standstill gap
+  float sB = 0, lat = 0, eLat = 0, eLong = 0;         // where it is on our path, its half extents across / along
+  int kind = -1;       // 0 traffic car, 1 parked car, 2 player's car, 3 person
+  bool still = false;  // parked, left standing or wrecked: can be driven round
 };
 
 struct TrafficObstacle {
@@ -96,6 +106,7 @@ struct TrafficStats {
   int spawns = 0, despawns = 0, despawnsInView = 0, lostCars = 0, deadEnds = 0;
   float viewDespawnMinDist = 1e9f;
   int stuck30 = 0;  // cars that stood still for 30 s
+  int passes = 0;   // drove round a parked / abandoned car
   long playerYieldFrames = 0;  // traffic braking for the player's car
   float playerMinGap = 1e9f;
   double speedSum = 0;
@@ -172,7 +183,11 @@ class TrafficSim {
   void pointAt(const TrafficAgent& a, float s, float& x, float& y, float& z, float& tx, float& ty) const;
   // Nearest thing in the car's lane ahead: bumper gap, its speed along the path, standstill gap.
   bool leader(const TrafficAgent& a, const std::vector<TrafficAgent*>& cars, const std::vector<TrafficObstacle>& obst,
-              float range, float& gap, float& vl, float& s0, float& leaderRearS, int& kind) const;
+              float range, TrafficLead& ld) const;
+  bool projectOn(const TrafficAgent& a, float bx, float by, float sMax, float& sB, float& lat, float& tx, float& ty, float& pz) const;
+  float passOffAt(const TrafficAgent& a, float s) const;
+  void tryPass(TrafficAgent& a, const std::vector<TrafficAgent*>& cars, const std::vector<TrafficObstacle>& obst, const TrafficLead& ld,
+               const TrafficNode& seg);
   bool zoneConflict(const TrafficAgent& a, const TrafficCrossing& ca, const TrafficAgent& h) const;
   bool canClaim(const TrafficAgent& a, const TrafficCrossing& cr);
   bool hasClaim(const TrafficAgent& a, uint32_t cluster) const;

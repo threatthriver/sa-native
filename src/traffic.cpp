@@ -493,63 +493,134 @@ void TrafficSim::pointAt(const TrafficAgent& a, float s, float& x, float& y, flo
   tx = dx / l, ty = dy / l;
 }
 
+// Nearest point of the path ahead (from the car's own position up to sMax) to (bx, by): path s,
+// signed distance (+ = left), the tangent there and the path's height.
+bool TrafficSim::projectOn(const TrafficAgent& a, float bx, float by, float sMax, float& sB, float& lat, float& tx, float& ty,
+                           float& pz) const {
+  int n = (int)a.path.size();
+  float best = 1e30f, bt = 0;
+  int bi = -1;
+  for (int i = std::max(0, a.pathIdx); i < n - 1 && a.path[i].s < sMax; i++) {
+    const TrafficPathPt &p = a.path[i], &q = a.path[i + 1];
+    float ex = q.x - p.x, ey = q.y - p.y, l2 = ex * ex + ey * ey;
+    float t = l2 > 1e-6f ? std::clamp(((bx - p.x) * ex + (by - p.y) * ey) / l2, 0.f, 1.f) : 0.f;
+    float d2 = sq(p.x + ex * t - bx) + sq(p.y + ey * t - by);
+    if (d2 < best) best = d2, bi = i, bt = t;
+  }
+  if (bi < 0) return false;
+  const TrafficPathPt &p = a.path[bi], &q = a.path[bi + 1];
+  float ex = q.x - p.x, ey = q.y - p.y, l = std::max(1e-4f, std::hypot(ex, ey));
+  tx = ex / l, ty = ey / l;
+  lat = std::copysign(std::sqrt(best), (bx - p.x) * -ty + (by - p.y) * tx);  // to the nearest point, not the line extended
+  sB = p.s + (q.s - p.s) * bt;
+  pz = p.z + (q.z - p.z) * bt;
+  return true;
+}
+
+// Sideways shift (+ = left) of the way we drive at path s while going round something.
+float TrafficSim::passOffAt(const TrafficAgent& a, float s) const {
+  if (a.passOff == 0.f) return 0.f;
+  auto sm = [](float x) {
+    x = std::clamp(x, 0.f, 1.f);
+    return x * x * (3 - 2 * x);
+  };
+  return a.passOff * sm((s - a.passS0) / a.passUp) * (1.f - sm((s - (a.passS1 - 7.f)) / 7.f));
+}
+
 // Looks along the planned path (not just straight ahead) for the nearest car, person or obstacle
 // whose footprint reaches into our lane.
 bool TrafficSim::leader(const TrafficAgent& a, const std::vector<TrafficAgent*>& cars, const std::vector<TrafficObstacle>& obst,
-                        float range, float& gap, float& vl, float& s0, float& leaderRearS, int& kind) const {
+                        float range, TrafficLead& ld) const {
   float fx = -std::sin(a.angle), fy = std::cos(a.angle);
-  gap = 1e9f;
+  ld = TrafficLead();
   bool found = false;
   int n = (int)a.path.size();
   // Path heights come from the nodes; correct them by how far our own ground is off.
   float zBias = n ? a.groundZ - a.path[std::min(a.pathIdx, n - 1)].z : 0.f;
   auto test = [&](float bx, float by, float bz, float bhw, float bhl, float bang, float bvx, float bvy, float margin, float standGap,
-                  uint32_t buid, int bkind) {
+                  uint32_t buid, int bkind, bool still) {
     float dx = bx - a.x, dy = by - a.y;
     float reach = range + a.halfL + bhl + 2.f;
     if (dx * dx + dy * dy > reach * reach) return;
     if (dx * fx + dy * fy < -a.halfL - bhl) return;
-    float sMax = a.pathS + range + bhl;
-    float best = 1e30f, bt = 0;
-    int bi = -1;
-    for (int i = std::max(0, a.pathIdx); i < n - 1 && a.path[i].s < sMax; i++) {
-      const TrafficPathPt &p = a.path[i], &q = a.path[i + 1];
-      float ex = q.x - p.x, ey = q.y - p.y, l2 = ex * ex + ey * ey;
-      float t = l2 > 1e-6f ? std::clamp(((bx - p.x) * ex + (by - p.y) * ey) / l2, 0.f, 1.f) : 0.f;
-      float d2 = sq(p.x + ex * t - bx) + sq(p.y + ey * t - by);
-      if (d2 < best) best = d2, bi = i, bt = t;
-    }
-    if (bi < 0) return;
-    const TrafficPathPt &p = a.path[bi], &q = a.path[bi + 1];
+    float sB, lat, tx, ty, pz;
+    if (!projectOn(a, bx, by, a.pathS + range + bhl, sB, lat, tx, ty, pz)) return;
     // On a bridge above our road or a road below it (steep hills are fine: compared with our
     // path's height there, not with ours).
-    if (std::fabs(bz - (p.z + (q.z - p.z) * bt + zBias)) > 3.5f) return;
-    float sB = p.s + (q.s - p.s) * bt;
+    if (std::fabs(bz - (pz + zBias)) > 3.5f) return;
     if (sB < a.pathS - 0.05f) return;  // level with or behind our centre: not in front of us
     if (buid && sB < a.pathS + 0.05f && buid > a.uid) return;
-    float ex = q.x - p.x, ey = q.y - p.y, l = std::max(1e-4f, std::hypot(ex, ey));
-    float tx = ex / l, ty = ey / l, nx = -ty, ny = tx;
+    float nx = -ty, ny = tx;
     float bfx = -std::sin(bang), bfy = std::cos(bang), brx = bfy, bry = -bfx;
     float eLong = std::fabs(bhl * (bfx * tx + bfy * ty)) + std::fabs(bhw * (brx * tx + bry * ty));
     float eLat = std::fabs(bhl * (bfx * nx + bfy * ny)) + std::fabs(bhw * (brx * nx + bry * ny));
-    float lat = std::sqrt(best);  // to the nearest point of the path (not its line extended)
     float g = sB - a.pathS - a.halfL - eLong;
-    if (lat > a.halfW + eLat + (g < 0 ? 0.2f : margin)) return;  // beside us it only needs to clear our side
-    if (g < gap) {
-      gap = g, vl = std::max(0.f, bvx * tx + bvy * ty), s0 = standGap, leaderRearS = sB - eLong, kind = bkind;
+    float latEff = std::fabs(lat - passOffAt(a, sB));
+    if (latEff > a.halfW + eLat + (g < 0 ? 0.2f : margin)) return;  // beside us it only needs to clear our side
+    if (g < ld.gap) {
+      ld.gap = g, ld.vl = std::max(0.f, bvx * tx + bvy * ty), ld.s0 = still ? 7.f : standGap, ld.rearS = sB - eLong;
+      ld.kind = bkind, ld.still = still, ld.sB = sB, ld.lat = lat, ld.eLat = eLat, ld.eLong = eLong;
       found = true;
     }
   };
   for (TrafficAgent* b : cars)
     if (b != &a)
       test(b->x, b->y, b->groundZ, b->halfW, b->halfL, b->angle, -std::sin(b->angle) * b->speed, std::cos(b->angle) * b->speed, 0.45f, 2.5f,
-           b->uid, 0);
+           b->uid, 0, b->lost);
   for (const TrafficObstacle& o : obst) {
-    test(o.x, o.y, o.z, o.halfW, o.halfL, o.angle, o.vx, o.vy, o.kind == 2 ? 0.7f : (o.kind == 0 ? 0.2f : 0.5f), 2.5f, 0, 1 + o.kind);
+    bool still = o.kind == 0 || (o.kind == 1 && o.vx * o.vx + o.vy * o.vy < 0.09f);  // parked, or the player's car left standing
+    test(o.x, o.y, o.z, o.halfW, o.halfL, o.angle, o.vx, o.vy, o.kind == 2 ? 0.7f : (o.kind == 0 ? 0.2f : 0.5f), 2.5f, 0, 1 + o.kind, still);
     if (o.kind == 2 && o.vx * o.vx + o.vy * o.vy > 0.25f)  // where a walking person will be in a moment
-      test(o.x + o.vx * 0.8f, o.y + o.vy * 0.8f, o.z, o.halfW, o.halfL, o.angle, 0, 0, 0.5f, 2.5f, 0, 3);
+      test(o.x + o.vx * 0.8f, o.y + o.vy * 0.8f, o.z, o.halfW, o.halfL, o.angle, 0, 0, 0.5f, 2.5f, 0, 3, false);
   }
   return found;
+}
+
+// Starts driving round a car parked or abandoned in our lane, through the lane to our left,
+// if the road is wide enough, no junction is near and that lane is free for the whole move
+// (oncoming cars included).
+void TrafficSim::tryPass(TrafficAgent& a, const std::vector<TrafficAgent*>& cars, const std::vector<TrafficObstacle>& obst,
+                         const TrafficLead& ld, const TrafficNode& seg) {
+  float off = ld.lat + ld.eLat + a.halfW + 0.8f;
+  float room;
+  if (seg.oppLanes > 0 && seg.width < 0.5f) room = seg.laneOff + seg.oppLanes * kLane - a.halfW - 0.5f;  // into the oncoming lane
+  else if (seg.oppLanes > 0) room = seg.lane * kLane + 0.5f * kLane - a.halfW - 0.3f;  // stay this side of the median
+  else room = seg.laneOff + 0.5f * seg.lanes * kLane - a.halfW - 0.3f;                 // one-way road
+  if (off < 0.5f || off > room) return;
+  float s0 = a.pathS - 1.f, s1 = ld.sB + ld.eLong + 2 * a.halfL + 11.f;
+  if (a.path.empty() || s1 > a.path.back().s - 5.f) return;
+  for (const TrafficCrossing& c : a.crossings)
+    if (c.stopS < s1 + 10.f && c.exitS > a.pathS - a.halfL) return;
+  float T = (s1 - a.pathS) / 5.f + 2.f;
+  int n = (int)a.path.size();
+  float zBias = a.groundZ - a.path[std::min(a.pathIdx, n - 1)].z;
+  auto blocked = [&](float bx, float by, float bz, float bhw, float bhl, float bang, float closing, float margin) {
+    float sB, lat, tx, ty, pz;
+    if (!projectOn(a, bx, by, s1 + 10.f + closing * T, sB, lat, tx, ty, pz) || std::fabs(bz - (pz + zBias)) > 3.5f) return false;
+    if (std::fabs(sB - ld.sB) < 0.3f && std::fabs(lat - ld.lat) < 0.3f) return false;  // the one we go round
+    if (sB < a.pathS + 0.5f) {  // beside or behind us: measure in the car's own frame
+      float fx = -std::sin(a.angle), fy = std::cos(a.angle);
+      sB = a.pathS + (bx - a.x) * fx + (by - a.y) * fy;
+      lat = (bx - a.x) * -fy + (by - a.y) * fx;
+    }
+    float bfx = -std::sin(bang), bfy = std::cos(bang), brx = bfy, bry = -bfx;
+    float eLat = std::fabs(bhl * (bfx * -ty + bfy * tx)) + std::fabs(bhw * (brx * -ty + bry * tx));
+    if (std::fabs(lat - off) > a.halfW + eLat + margin) return false;
+    return sB > a.pathS - 15.f && sB < s1 + 5.f + closing * T;
+  };
+  for (const TrafficAgent* b : cars) {
+    if (b == &a) continue;
+    float bfx = -std::sin(b->angle), bfy = std::cos(b->angle);
+    float c = bfx * -std::sin(a.angle) + bfy * std::cos(a.angle);
+    if (blocked(b->x, b->y, b->groundZ, b->halfW, b->halfL, b->angle, c < -0.3f ? b->speed + 0.5f : 0.f, 1.0f)) return;
+  }
+  for (const TrafficObstacle& o : obst)
+    if (blocked(o.x, o.y, o.z, o.halfW, o.halfL, o.angle, 0.f, o.kind == 2 ? 0.8f : 0.4f)) return;
+  a.passOff = off, a.passS0 = s0, a.passS1 = s1, a.passUp = std::clamp(ld.gap + a.halfL, 5.f, 10.f);
+  stats.passes++;
+  if (logOn)
+    std::fprintf(stderr, "traffic pass: car %u at %.1f %.1f round kind %d (gap %.1f lat %.2f), shift %.2f m over s %.1f..%.1f (car at %.1f)\n", a.uid, a.x,
+                 a.y, ld.kind, ld.gap, ld.lat, off, s0, s1, a.pathS);
 }
 
 // Do two cars' ways through the same junction come within touching distance?
@@ -785,10 +856,9 @@ bool TrafficSim::trySpawn(const TrafficView& view, bool initial, const std::vect
       // Start at a speed it can keep: its cruise speed, less with something close ahead, a curve
       // or a signal that is not green.
       float v0 = a.route[0].cruise * a.speedFactor * (0.75f + 0.15f * U01(rng_));
-      float gap, vl, sg, lr;
-      int lkind;
-      if (leader(a, cars, obst, 70.f, gap, vl, sg, lr, lkind))  // no harder than gentle braking for it
-        while (v0 > 0 && sg + v0 * a.gapTime + v0 * (v0 - vl) / (2 * std::sqrt(a.maxAccel * kComfortBrake)) > 0.8f * gap) v0 -= 0.5f;
+      TrafficLead ld;
+      if (leader(a, cars, obst, 70.f, ld))  // no harder than gentle braking for it
+        while (v0 > 0 && ld.s0 + v0 * a.gapTime + v0 * (v0 - ld.vl) / (2 * std::sqrt(a.maxAccel * kComfortBrake)) > 0.8f * ld.gap) v0 -= 0.5f;
       v0 = std::max(v0, 0.f);
       // Nor in front of a car that would have to brake hard for us.
       bool cutIn = false;
@@ -842,9 +912,11 @@ void TrafficSim::stepCar(TrafficAgent& a, const std::vector<TrafficAgent*>& cars
   if (a.path.size() < 2) return;
   project(a, false);
   for (int guard = 0; guard < 4 && a.route.size() >= 3 && a.pathS > a.popS; guard++) {
+    float shift = a.popS;  // the new path starts here
     a.prev = a.route[0];
     a.route.erase(a.route.begin());
     buildPath(a);
+    a.passS0 -= shift, a.passS1 -= shift;
     ensureRoute(a);
     project(a, true);
   }
@@ -870,6 +942,7 @@ void TrafficSim::stepCar(TrafficAgent& a, const std::vector<TrafficAgent*>& cars
   float Ld = std::clamp(3.0f + 0.5f * v, 4.5f, 20.f);
   float lx, ly, lz, ltx, lty;
   pointAt(a, a.pathS - hb + Ld, lx, ly, lz, ltx, lty);
+  if (float po = passOffAt(a, a.pathS - hb + Ld)) lx -= lty * po, ly += ltx * po;  // going round something
   float dx = lx - rx, dy = ly - ry, d2 = std::max(1.f, dx * dx + dy * dy);
   float left = -(dx * std::cos(a.angle) + dy * std::sin(a.angle));
   float want = std::atan(2.f * a.wheelbase * left / d2);
@@ -907,9 +980,10 @@ void TrafficSim::stepCar(TrafficAgent& a, const std::vector<TrafficAgent*>& cars
   }
   // Following: keep a time gap to whatever is in our lane ahead (intelligent-driver model).
   float range = std::max(25.f, v * a.gapTime * 1.5f + v * v / (2 * kComfortBrake) + 10.f);
-  float gap = 1e9f, vl = 0, s0 = 2.5f, leaderRear = 1e9f;
-  int leadKind = -1;
-  bool haveLeader = leader(a, cars, obst, range, gap, vl, s0, leaderRear, leadKind);
+  TrafficLead ld;
+  bool haveLeader = leader(a, cars, obst, range, ld);
+  float gap = ld.gap, vl = ld.vl, s0 = ld.s0, leaderRear = ld.rearS;
+  int leadKind = ld.kind;
   if (haveLeader) {
     float sStar = s0 + std::max(0.f, v * a.gapTime + v * (v - vl) / (2 * std::sqrt(a.maxAccel * kComfortBrake)));
     float aI = a.maxAccel * (1.f - pow4(v / vc) - sq(sStar / std::max(gap, 0.2f)));
@@ -924,6 +998,14 @@ void TrafficSim::stepCar(TrafficAgent& a, const std::vector<TrafficAgent*>& cars
       stats.playerMinGap = std::min(stats.playerMinGap, gap);
     }
   }
+  // Drive round a parked, abandoned or wrecked car in our lane once it is clear it won't move.
+  if (a.passOff == 0.f) {
+    a.passWait = haveLeader && ld.still && ld.gap < 30.f && !a.lost ? a.passWait + dt : 0.f;
+    if (a.passWait > 1.5f && ld.gap > 4.5f) tryPass(a, cars, obst, ld, segNode(here.seg));
+  } else if (a.pathS - a.halfL > a.passS1) {
+    a.passOff = 0.f;
+  }
+  if (a.passOff != 0.f && (6.f - v) * 1.5f < aCmd) aCmd = (6.f - v) * 1.5f;  // slowly past it
   // Junctions: traffic lights, then first come first served for ways that cross. The next two
   // junctions are handled, so one right after another is claimed before reaching it.
   float front = a.pathS + a.halfL;
@@ -1034,7 +1116,7 @@ void TrafficSim::stepCar(TrafficAgent& a, const std::vector<TrafficAgent*>& cars
   else a.groundZ += (target - a.groundZ) * std::min(1.f, 10.f * dt);
 
   if (logOn) {
-    if (!a.lost && vNew > 1.f) {
+    if (!a.lost && vNew > 1.f && a.passOff == 0.f) {
       float e = std::fabs(a.latErr);
       stats.latSum += e, stats.latN++, stats.latMax = std::max(stats.latMax, e);
       bool straight = here.curv == 0 && (a.pathIdx + 3 >= (int)a.path.size() || a.path[a.pathIdx + 3].curv == 0) &&
@@ -1115,6 +1197,7 @@ void TrafficSim::report() const {
                s.minGap > 1e8f ? -1.f : s.minGap, s.overlapFrames, s.overlapPairs, s.playerOverlapFrames, s.parkedOverlapFrames);
   std::fprintf(stderr, "trafficlog player car: in a car's way %ld car-frames (braking for it), closest bumper gap %.2f m\n", s.playerYieldFrames,
                s.playerMinGap > 1e8f ? -1.f : s.playerMinGap);
+  std::fprintf(stderr, "trafficlog passing: %d times drove round a car parked or left in the lane\n", s.passes);
   std::fprintf(stderr, "trafficlog stuck: %d cars stood still for 30 s or more (a red light is at most ~17 s)\n", s.stuck30);
   std::fprintf(stderr, "trafficlog junctions: %d passed, red-light violations %d, stops at red %d\n", s.junctions, s.redViolations, s.redStops);
   std::fprintf(stderr, "trafficlog speeds: mean %.1f m/s (%.0f km/h) while moving, max %.1f m/s; max lateral accel %.2f m/s2, max braking %.2f m/s2, hard-brake car-frames %ld\n",

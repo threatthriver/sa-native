@@ -19,7 +19,8 @@ workstream runs on its own branch and is merged after its tests pass.
 - [x] Junctions: traffic lights from the navi light phases, yielding, no driving through cross traffic
 - [x] Following distance, braking for cars/peds/player, no stacking or overlapping
 - [x] Spawn and remove out of the player's view; density by traffic level and time of day
-- [ ] Drive around cars parked or abandoned in the lane (now they queue behind, then vanish out of view)
+- [~] Drive around cars parked or abandoned in the lane: done through a free lane on the left away from junctions;
+  near junctions they still queue behind (and vanish out of view after 60 s); no abort if the way closes mid-move
 - [ ] Lane changes between junctions; U-turns at dead ends (now they stop there and vanish out of view)
 - [ ] Car models by zone and time from popcycle.dat (now cargrp CASUAL_POOR by city)
 - [ ] Occlusion-aware spawning (now: anything inside a widened view cone counts as seen)
