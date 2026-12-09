@@ -33,6 +33,7 @@
 #include "paths.hpp"
 #include "player.hpp"
 #include "population.hpp"
+#include "pednav.hpp"
 #include "vehicle.hpp"
 #include <climits>
 #include <functional>
@@ -196,6 +197,22 @@ struct Ped {
   sa::V3 threat;                       // where the danger came from (flee away from it)
   bool gang = false, fellFront = false;
   sa::V3 slide;  // shove velocity from a hit, decays over ~0.5 s
+  // Walking the ped path network (wanderStep): the segment from -> to, the node after it, the
+  // crossing flags of both links, and this ped's own sideways place across the path width.
+  enum Nav : uint8_t { NavFree, NavWalk, NavKerb, NavCross, NavPause, NavChat } nav = NavFree;
+  sa::PedNodeRef navFrom, navTo, navNext;
+  uint8_t navCross = 0, navNextCross = 0;
+  float lane = 0;      // -0.5..0.5 of the path width, to the right of the walking direction
+  float shift = 0;     // smoothed sideways shift (m, + = right) for passing people and obstacles
+  float obsShift = 0;  // sideways shift wanted for parked cars and walls, refreshed by scans
+  float navT = 0, navLeft = 0, scanT = 0, chatCool = 0, crossLeft = 0;
+  uint32_t uid = 0, chatWith = 0;
+  const sa::IfpAnim* idle = nullptr;  // clip of a pause, chat or kerb wait (one-shot when idleOnce)
+  bool idleOnce = false, talker = false;
+  // --pedlog statistics for this ped.
+  float logYaw[12] = {0}, logYawT[12] = {0};
+  int logN = 0, logSamples = 0, logRev = 0, logCross = 0;
+  float logDist = 0, logDistMax = 0, logRoadStill = 0;
 };
 struct ParkedCar {
   int id = 0;
@@ -2347,6 +2364,74 @@ class Renderer {
         if (std::fabs(a.z - b.z) < 1.5f) statMinGap = std::min(statMinGap, std::hypot(a.x - b.x, a.y - b.y));
       }
   }
+  // ---- ped path network (W3): navigation state and --pedlog test statistics ----
+  sa::PedNav pedNav;
+  bool pedNavBuilt = false;
+  uint32_t nextPedUid = 1;
+  struct PedLog {
+    bool on = false;
+    float sampleT = 0;
+    double pedSeconds = 0, distSum = 0, roadTime = 0, roadStill = 0;
+    float distMax = 0;
+    int samples = 0, far3 = 0, reversals = 0, crossings = 0, lightWaits = 0, kerbWaits = 0, chats = 0, pauses = 0;
+    int spawnNode = 0, spawnPave = 0, joins = 0;
+  } pedLog;
+  // Every 0.1 s: each wandering ped's distance from the ped path network, whether it stands in a
+  // car lane (within 2.5 m of a car path line), and sharp reversals (>120 deg within 1 s of moving).
+  void pedLogSample(float dt) {
+    pedLog.sampleT += dt;
+    if (pedLog.sampleT < 0.1f) return;
+    pedLog.sampleT -= 0.1f;
+    for (auto& pp : peds) {
+      Ped& pd = *pp;
+      if (pd.state != Ped::Wander) {
+        pd.logN = 0;
+        continue;
+      }
+      const sa::V3& p = pd.body.pos;
+      float t, d;
+      pedNav.nearestSegment(p.x, p.y, p.z, 30.f, 4.f, false, t, d);
+      pedLog.pedSeconds += 0.1, pedLog.samples++, pedLog.distSum += d;
+      pedLog.distMax = std::max(pedLog.distMax, d);
+      pedLog.far3 += d > 3.f;
+      pd.logSamples++, pd.logDist += d, pd.logDistMax = std::max(pd.logDistMax, d);
+      if (pedNav.roadDistance(p.x, p.y, p.z, 2.5f) < 2.5f) {
+        pedLog.roadTime += 0.1;
+        if (pd.body.speed2d < 0.3f) pedLog.roadStill += 0.1, pd.logRoadStill += 0.1f;
+      }
+      if (pd.body.speed2d < 0.5f) continue;
+      float yaw = std::atan2(pd.body.vel.y, pd.body.vel.x);
+      bool rev = false;
+      for (int k = 0; k < pd.logN && k < 12; k++)
+        if (pd.life - pd.logYawT[k] <= 1.0f && std::fabs(std::remainder(yaw - pd.logYaw[k], 6.2831853f)) > 2.0944f) rev = true;
+      if (rev) {
+        pedLog.reversals++, pd.logRev++;
+        pd.logN = 0;
+      }
+      int slot = pd.logN % 12;
+      pd.logYaw[slot] = yaw, pd.logYawT[slot] = pd.life;
+      pd.logN++;
+    }
+  }
+  void printPedLog() {
+    const PedLog& L = pedLog;
+    double mins = std::max(1e-6, L.pedSeconds / 60.0);
+    std::fprintf(stderr,
+                 "pedlog: %.0f ped-s wandering; path distance mean %.2f m, max %.2f m, %.1f%% of samples > 3 m; "
+                 "sharp reversals %d (%.2f per ped-minute); in a car lane %.1f s, standing there %.1f s; crossings %d, "
+                 "kerb waits %d (light waits %d), chats %d, pauses %d; spawns on nodes %d, on pavement %d, rejoins %d\n",
+                 L.pedSeconds, L.samples ? L.distSum / L.samples : 0.0, L.distMax, L.samples ? 100.0 * L.far3 / L.samples : 0.0,
+                 L.reversals, L.reversals / mins, L.roadTime, L.roadStill, L.crossings, L.kerbWaits, L.lightWaits, L.chats,
+                 L.pauses, L.spawnNode, L.spawnPave, L.joins);
+    static const char* navNames[] = {"free", "walk", "kerb", "cross", "pause", "chat"};
+    for (auto& pp : peds) {
+      const Ped& pd = *pp;
+      std::fprintf(stderr, "  ped %-9s life %5.1f s state %d nav %-5s pos %.1f %.1f path dist mean %.2f max %.2f, reversals %d, "
+                   "crossings %d, standing in a lane %.1f s\n",
+                   pd.model.c_str(), pd.life, (int)pd.state, navNames[pd.nav], pd.body.pos.x, pd.body.pos.y,
+                   pd.logSamples ? pd.logDist / pd.logSamples : 0.f, pd.logDistMax, pd.logRev, pd.logCross, pd.logRoadStill);
+    }
+  }
   void updatePeds(float dt) {
     // Despawn far peds.
     for (size_t i = 0; i < peds.size();) {
@@ -2359,7 +2444,10 @@ class Renderer {
       }
     }
     if (!pedsOn) return;
-    float day = std::clamp(atmos.day, 0.f, 1.f);
+    if (!pedNavBuilt) pedNav.build(roadPaths), pedNavBuilt = true;
+    sa::Atmos now;  // from the clock: `atmos` is only refreshed when a frame is drawn
+    atmosphere.evaluate(clockHours, now);
+    float day = std::clamp(now.day, 0.f, 1.f);
     size_t maxPeds = (size_t)(6 + 10 * day);
     pedSpawnTimer -= dt;
     int tries = populateNow ? 400 : 6;
@@ -2395,12 +2483,15 @@ class Renderer {
       const std::string& ptype = pop.peds[pop.pedByName[model]].pedType;
       pd->gang = ptype.rfind("GANG", 0) == 0;
       pd->female = ptype == "CIVFEMALE" || ptype == "PROSTITUTE";
+      pd->uid = nextPedUid++;
+      pedLog.spawnPave++;
       peds.push_back(std::move(pd));
       pedSpawnTimer = 0.35f;
     }
     reactToPlayer();
     for (auto& pp : peds) stepPed(*pp, dt);
     separatePeds();
+    if (pedLog.on) pedLogSample(dt);
     populateNow = false;
   }
   // Parked cars from the map's car generators (random models from cargrp.dat where the map says -1).
@@ -4335,6 +4426,7 @@ static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
     std::fprintf(stderr, "procobj: %d placed\n", Renderer::kProcSlots - (int)r.procFree.size());
     std::fprintf(stderr, "ped reactions: %d staggers, %d falls, %d dives, %d fleeing starts, closest ped gap %.2f m\n",
                  r.statStagger, r.statFalls, r.statDives, r.statFlee, r.statMinGap > 1e8f ? -1.f : r.statMinGap);
+    if (r.pedLog.on) r.printPedLog();
   }
   std::fprintf(stderr, "snapshot %s: %d instances, %d draws, %d models loaded (%.0f ms load, %.1f ms frame)\n",
                ok ? "saved" : "FAILED", r.lastVisible, r.lastDraws, r.loadedModels, loadMs, frameMs);
@@ -4718,6 +4810,7 @@ int main(int argc, const char** argv) {
       else if (a == "--steps" && i + 1 < argc) gSnapSteps = std::atoi(argv[++i]);
       else if (a == "--sprint") gSnapSprint = true;
       else if (a == "--crowd") gSnapCrowd = true;
+      else if (a == "--pedlog") r->pedLog.on = true;
       else if (a == "--savetest" && i + 1 < argc) gSaveTest = std::atoi(argv[++i]) - 1;
       else if (a == "--drivetest") gSnapDrive = true;
       else if (a == "--keyf" && i + 1 < argc) gSnapKeyF.push_back(std::atoi(argv[++i]));
