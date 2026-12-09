@@ -29,6 +29,7 @@
 
 #include "anim.hpp"
 #include "atmosphere.hpp"
+#include "audio.hpp"
 #include "paths.hpp"
 #include "player.hpp"
 #include "population.hpp"
@@ -170,9 +171,17 @@ struct CharInstance {
   std::vector<std::array<__strong id<MTLBuffer>, 3>> vb;
   int ring = 0;
   float minZ = 0;
+  // Footfalls, found from the animation itself: a foot bone reaching its lowest point near the
+  // ground. footBind is each foot bone's bind-pose position (model space).
+  int footBone[2] = {-1, -1};
+  float footBind[2][3] = {{0, 0, 0}, {0, 0, 0}};
+  float footZ[2] = {0, 0}, footLo[2] = {0, 0}, footHi[2] = {0, 0}, footSince[2] = {1, 1}, footGround = 0;
+  bool footUp[2] = {false, false};
+  uint8_t steps = 0;  // bit 0 left, bit 1 right: footfalls since the sound code last looked
 };
 struct Ped {
   std::string model;
+  bool female = false;  // picks the pain voice
   CharInstance ch;
   sa::Player body;
   float yaw = 0, think = 0, stuck = 0, life = 0;
@@ -196,6 +205,7 @@ struct ParkedCar {
 };
 struct TrafficCar {
   ParkedCar car;
+  uint32_t uid = 0;  // stable identity (the vector reorders on removal); keys its engine sound
   uint16_t curArea = 0, curNode = 0;
   uint16_t nextArea = 0, nextNode = 0;
   float speed = 0, targetSpeed = 12.f, laneOffset = 2.0f;
@@ -218,6 +228,16 @@ static const char* kShaderSource =
 
 // ---------------------------------------------------------------- renderer
 
+// Per-model vehicle sounds (models 400-631): engine banks, horn, doors, default radio station.
+struct VehAudio {
+  int type, playerBank, dummyBank, horn;
+  float hornPitch;
+  int door, radio;
+  float enginePitch, volOffset;
+};
+static const VehAudio kVehAudio[] = {
+#include "vehaudio.inc"
+};
 class Renderer {
  public:
   id<MTLDevice> device;
@@ -269,6 +289,7 @@ class Renderer {
   std::vector<TrafficCar> traffic;
   float trafficSpawnTimer = 0;
   bool driving = false;
+  bool hornHeld = false;  // H while driving
   bool coasting = false;  // left a moving car: activeCar keeps rolling driverless until it stops
   sa::VehicleState activeCar;
   int nextDrivenKey = -1;
@@ -281,7 +302,7 @@ class Renderer {
   std::string zoneLabel, zoneText;
   float zoneTimer = 0;
   // Frontend (title screen, main menu, pause menu).
-  enum class Page { Title, Main, Pause, StartGame, Options, Display, Controls, Map, ConfirmQuit, ConfirmNew, LoadGame, SaveGame };
+  enum class Page { Title, Main, Pause, StartGame, Options, Display, Controls, Map, ConfirmQuit, ConfirmNew, LoadGame, SaveGame, Audio };
   bool inMenu = false, gameStarted = false, wantQuit = false, wantCapture = false;
   Page page = Page::Title;
   std::vector<Page> pageStack;
@@ -1130,6 +1151,12 @@ class Renderer {
       const float vc[4] = {0.32f, 0.65f, 0.42f, a};
       outlined(0, vehText, RX(32.f) - textWidth(0, vehText, 1.1f), H - 102.f * S, 1.1f, 1.8f, vc, 1.5f);
     }
+    // ---- radio station name, top centre, while tuning ----
+    if (radioTimer > 0 && !radioText.empty()) {
+      float a = std::min(1.f, radioTimer * 2.f);
+      const float rc[4] = {0.565f, 0.384f, 0.063f, a};
+      outlined(0, radioText, W * 0.5f - textWidth(0, radioText, 1.0f) * 0.5f, 22.f * S, 1.0f, 1.6f, rc, 1.5f);
+    }
     draw(hudTextPso, txt[0], fontTex[0]);
     draw(hudTextPso, txt[1], fontTex[1]);
   }
@@ -1169,8 +1196,17 @@ class Renderer {
         it.push_back({page == Page::SaveGame ? "CANCEL" : gxt("FEDS_TB", "Back")});
         break;
       case Page::Options:
-        it = {{gxt("FEO_DIS", "Display Setup")}, {gxt("FEO_CON", "Controller Setup")}, {gxt("FEDS_TB", "Back")}};
+        it = {{gxt("FEO_DIS", "Display Setup")}, {gxt("FEO_CON", "Controller Setup")}, {gxt("FEO_AUD", "Audio Setup")},
+              {gxt("FEDS_TB", "Back")}};
         break;
+      case Page::Audio: {
+        Item m{gxt("FEA_MUS", "Radio")};
+        m.slider = (int)std::lround(radioVolume * 10);
+        Item f{gxt("FEA_SFX", "SFX")};
+        f.slider = (int)std::lround(sfxVolume * 10);
+        it = {m, f, {gxt("FEA_RSS", "Radio station"), stationName(radio.station()), driving}, {gxt("FEDS_TB", "Back")}};
+        break;
+      }
       case Page::Display: {
         Item b{gxt("FED_BRI", "Brightness")};
         b.slider = (int)std::lround((brightness - 0.5f) / 1.0f * 10);
@@ -1189,6 +1225,7 @@ class Renderer {
       case Page::Controls:
         it = {{"W A S D", "MOVE", false},      {"MOUSE", "LOOK", false},          {"SHIFT", "SPRINT", false},
               {"OPTION", "WALK", false},       {"SPACE", "JUMP", false},          {"F", "ENTER / EXIT CAR", false},
+              {"H", "HORN", false},            {"R / WHEEL", "RADIO STATION", false},
               {"0", "FREE CAMERA", false},
               {"1 - 5", "TELEPORT", false},    {", .", "TIME OF DAY", false},     {"ESC", "PAUSE MENU", false},
               {gxt("FEDS_TB", "Back")}};
@@ -1208,6 +1245,7 @@ class Renderer {
       case Page::Pause: return gxt("FEM_MM", "Main Menu");
       case Page::StartGame: return gxt("FEN_STA", "Start Game");
       case Page::Options: return gxt("FEP_OPT", "Options");
+      case Page::Audio: return gxt("FEH_AUD", "Audio");
       case Page::Display: return gxt("FEH_DIS", "Display");
       case Page::Controls: return gxt("FEH_CON", "Controller");
       case Page::Map: return gxt("FEH_MAP", "Map");
@@ -1339,6 +1377,7 @@ class Renderer {
     if (near && saveArmed) {
       saveArmed = false;
       openMenu(Page::SaveGame);
+      uiSound(14, 59);  // the original's "info" chime
     } else if (!near && dx * dx + dy * dy > 4.0f) {
       saveArmed = true;
     }
@@ -1394,7 +1433,13 @@ class Renderer {
       case Page::Options:
         if (i == 0) goPage(Page::Display);
         if (i == 1) goPage(Page::Controls);
-        if (i == 2) goBack();
+        if (i == 2) goPage(Page::Audio);
+        if (i == 3) goBack();
+        break;
+      case Page::Audio:
+        if (i <= 1) adjust(i, 1);
+        if (i == 2) adjust(i, 1);
+        if (i == 3) goBack();
         break;
       case Page::Display:
         if (i <= 1) adjust(i, 1);
@@ -1421,6 +1466,19 @@ class Renderer {
     }
   }
   void adjust(int i, int dir) {
+    if (page == Page::Audio) {
+      if (i == 0) radioVolume = std::clamp(radioVolume + dir * 0.1f, 0.f, 1.f);
+      if (i == 1) {
+        sfxVolume = std::clamp(sfxVolume + dir * 0.1f, 0.f, 1.f);
+        mixer.setBusVolumes(sfxVolume, radioVolume);
+        sfxPlay(60, 8, 0.5f, 1, sa::kBusFrontend);  // the original's volume test beep
+      }
+      if (i == 2 && driving) {
+        radioCooldown = 0;
+        nextStation(dir);
+      }
+      return;
+    }
     if (page != Page::Display) return;
     if (i == 0) brightness = std::clamp(brightness + dir * 0.1f, 0.5f, 1.5f);
     else if (i == 1) drawScale = std::clamp(drawScale + dir * 0.26f, 0.4f, 3.0f);
@@ -1431,6 +1489,7 @@ class Renderer {
     if (!inMenu) return false;
     if (page == Page::Title) {
       page = Page::Main, sel = 0, pageTime = 0;
+      uiSound(6);
       return true;
     }
     auto items = menuItems();
@@ -1453,26 +1512,42 @@ class Renderer {
       return true;
     }
     if (n == 0) return true;
+    int was = sel;
     if (k == 126 || k == 13) step(-1);
     else if (k == 125 || k == 1) step(1);
-    else if (k == 123 || k == 0) adjust(sel, -1);
-    else if (k == 124 || k == 2) adjust(sel, 1);
-    else if (k == 36 || k == 49 || k == 76) activate(sel);
-    else if (k == 53 || k == 51) goBack();
+    else if (k == 123 || k == 0 || k == 124 || k == 2) {
+      if (sel < n && (items[sel].slider >= 0 || page == Page::Audio || page == Page::Display)) uiSound(4);
+      adjust(sel, k == 123 || k == 0 ? -1 : 1);
+    } else if (k == 36 || k == 49 || k == 76) {
+      bool ok = sel < n && items[sel].enabled;
+      bool back = ok && sel == n - 1 && page != Page::Pause && page != Page::Main && page != Page::ConfirmQuit && page != Page::ConfirmNew;
+      uiSound(!ok ? 2 : back ? 0 : 6);
+      activate(sel);
+    } else if (k == 53 || k == 51) {
+      uiSound(0);
+      goBack();
+    }
+    if (sel != was && (k == 126 || k == 13 || k == 125 || k == 1)) uiSound(4);
     return true;
   }
   void menuClick() {
     if (!inMenu) return;
     if (page == Page::Title) {
       page = Page::Main, sel = 0, pageTime = 0;
+      uiSound(6);
       return;
     }
     for (size_t i = 0; i < itemRects.size(); i++)
       if (mouseY >= itemRects[i].y0 && mouseY < itemRects[i].y1) {
         sel = (int)i;
         auto items = menuItems();
-        if (i < items.size() && items[i].slider >= 0) adjust((int)i, mouseX > lastW * 0.6f ? 1 : -1);
-        else activate((int)i);
+        if (i < items.size() && items[i].slider >= 0) {
+          uiSound(4);
+          adjust((int)i, mouseX > lastW * 0.6f ? 1 : -1);
+        } else {
+          uiSound(i < items.size() && items[i].enabled ? 6 : 2);
+          activate((int)i);
+        }
         return;
       }
   }
@@ -1480,7 +1555,7 @@ class Renderer {
     for (size_t i = 0; i < itemRects.size(); i++)
       if (mouseY >= itemRects[i].y0 && mouseY < itemRects[i].y1) {
         auto items = menuItems();
-        if (i < items.size() && items[i].enabled) sel = (int)i;
+        if (i < items.size() && items[i].enabled && sel != (int)i) sel = (int)i, uiSound(4);
       }
   }
   float lastW = 1600, lastH = 900;
@@ -1611,7 +1686,7 @@ class Renderer {
     switch (page) {
       case Page::Pause: art = "back2"; break;
       case Page::StartGame: case Page::LoadGame: case Page::SaveGame: art = "back3"; break;
-      case Page::Options: art = "back4"; break;
+      case Page::Options: case Page::Audio: art = "back4"; break;
       case Page::Display: art = "back5"; break;
       case Page::Controls: art = "back6"; break;
       case Page::ConfirmQuit: case Page::ConfirmNew: art = "back7"; break;
@@ -1791,8 +1866,63 @@ class Renderer {
       sa::skinVertices(pt.md, pt.skin, boneMats, skinned);
       for (auto& v : skinned) mn = std::min(mn, v.pz);
       std::memcpy([ci.vb[i][0] contents], skinned.data(), skinned.size() * sizeof(sa::Vertex));
+      if (i == 0) initFeet(ci, pt.skin);
     }
     ci.minZ = mn < 1e8f ? mn : 0;  // feet height in the idle pose
+  }
+  // Foot bones of the ped skeleton (HAnim ids 43 left foot, 53 right foot) and their bind-pose
+  // positions: the translation of the inverse of the inverse-bind matrix.
+  void initFeet(CharInstance& ci, const sa::SkinData& sk) {
+    static const int ids[2] = {43, 53};
+    for (int k = 0; k < 2; k++) {
+      ci.footBone[k] = -1;
+      for (size_t b = 0; b < sk.bones.size(); b++)
+        if (sk.bones[b].nodeId == ids[k]) ci.footBone[k] = (int)b;
+      if (ci.footBone[k] < 0) continue;
+      const float* m = sk.bones[(size_t)ci.footBone[k]].invBind;  // column-major affine
+      float a = m[0], b = m[4], c = m[8], d = m[1], e = m[5], f = m[9], g = m[2], h = m[6], i = m[10];
+      float det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+      if (std::fabs(det) < 1e-8f) {
+        ci.footBone[k] = -1;
+        continue;
+      }
+      float inv[9] = {(e * i - f * h) / det, (c * h - b * i) / det, (b * f - c * e) / det,
+                      (f * g - d * i) / det, (a * i - c * g) / det, (c * d - a * f) / det,
+                      (d * h - e * g) / det, (b * g - a * h) / det, (a * e - b * d) / det};
+      for (int r = 0; r < 3; r++)
+        ci.footBind[k][r] = -(inv[r * 3] * m[12] + inv[r * 3 + 1] * m[13] + inv[r * 3 + 2] * m[14]);
+    }
+    footUpdate(ci, 0);  // boneMats still hold the idle pose
+    ci.footGround = std::min(ci.footZ[0], ci.footZ[1]);
+    ci.steps = 0;
+  }
+  // A footfall is a foot coming back down after a swing. Each foot's recent lowest and highest
+  // points (slowly relaxing envelopes) give a per-gait scale: a sprinting body never puts its
+  // feet as low as standing does. Up = above 60% of that range, down = below 25%.
+  void footUpdate(CharInstance& ci, float dt) {
+    for (int k = 0; k < 2; k++) {
+      int b = ci.footBone[k];
+      if (b < 0 || (size_t)b * 16 + 16 > boneMats.size()) continue;
+      const float* m = &boneMats[(size_t)b * 16];
+      const float* q = ci.footBind[k];
+      float z = m[2] * q[0] + m[6] * q[1] + m[10] * q[2] + m[14];
+      ci.footZ[k] = z;
+      if (dt <= 0) {
+        ci.footLo[k] = ci.footHi[k] = z, ci.footUp[k] = false;
+        continue;
+      }
+      ci.footLo[k] = std::min(ci.footLo[k] + 0.05f * dt, z);
+      ci.footHi[k] = std::max(ci.footHi[k] - 0.05f * dt, z);
+      float range = ci.footHi[k] - ci.footLo[k];
+      ci.footSince[k] += dt;
+      if (range < 0.07f) continue;  // standing about
+      if (z > ci.footLo[k] + 0.6f * range) ci.footUp[k] = true;
+      else if (ci.footUp[k] && z < ci.footLo[k] + 0.25f * range && ci.footSince[k] > 0.15f) {
+        ci.footUp[k] = false;
+        ci.steps |= (uint8_t)(1 << k);
+        ci.footSince[k] = 0;
+      }
+    }
   }
   void animateInstance(CharInstance& ci, const sa::IfpAnim* a, float fade, bool loop, float speed, float dt) {
     if (!ci.tpl) return;
@@ -1803,6 +1933,7 @@ class Renderer {
       ci.anims[i].setSpeed(speed);
       ci.anims[i].advance(dt);
       ci.anims[i].skinMatrices(boneMats);
+      if (i == 0) footUpdate(ci, dt);
       sa::skinVertices(pt.md, pt.skin, boneMats, skinned);
       std::memcpy([ci.vb[i][ci.ring] contents], skinned.data(), skinned.size() * sizeof(sa::Vertex));
     }
@@ -1835,6 +1966,7 @@ class Renderer {
       else a = ifp.find("fall_fall");
     } else {
       if (!wasGrounded && airTime > 0.25f) landTimer = 0.3f;
+      if (!wasGrounded && airTime > 0.3f) landedAir = airTime;
       airTime = 0;
       if (landTimer > 0) {
         landTimer -= dt;
@@ -1981,6 +2113,7 @@ class Renderer {
     bool front = ax * std::cos(pd.body.heading) + ay * std::sin(pd.body.heading) > 0;
     pd.slide = {sx, sy, 0};
     if (up > 0) pd.body.vel.z = up, pd.body.grounded = false;
+    pedPain(pd, up > 2.f);  // knocked flying by a car: a scream; a shove: a groan
     if (fall) {
       pd.state = Ped::Down;
       pd.fellFront = !front;
@@ -2018,6 +2151,7 @@ class Renderer {
             float side = lx >= 0 ? 1.f : -1.f;
             hitPed(pd, c.pos, fx * dir * sp * 0.75f + rx * side * 1.5f, fy * dir * sp * 0.75f + ry * side * 1.5f,
                    std::min(1.5f + sp * 0.2f, 6.f), true);
+            sfxAt(39, 0x1D, pd.body.pos, std::clamp(sp / 15.f, 0.3f, 1.f), 1.f, 5.f, 60.f);  // car hits ped
           }
           continue;
         }
@@ -2256,7 +2390,9 @@ class Renderer {
       pd->run = runAnimFor(t->animGroup);
       float rs = sa::naturalSpeed(pd->run);
       if (rs > 0.5f) pd->runSpeed = rs;
-      pd->gang = pop.peds[pop.pedByName[model]].pedType.rfind("GANG", 0) == 0;
+      const std::string& ptype = pop.peds[pop.pedByName[model]].pedType;
+      pd->gang = ptype.rfind("GANG", 0) == 0;
+      pd->female = ptype == "CIVFEMALE" || ptype == "PROSTITUTE";
       peds.push_back(std::move(pd));
       pedSpawnTimer = 0.35f;
     }
@@ -2404,6 +2540,7 @@ class Renderer {
       tc.laneOffset = lane;
       tc.targetSpeed = 10.f + U(rng) * 5.f;
       tc.speed = tc.targetSpeed * 0.7f;
+      tc.uid = nextTrafficUid++;
       traffic.push_back(tc);
       trafficSpawnTimer = 0.45f;
     }
@@ -2606,6 +2743,7 @@ class Renderer {
         break;
       }
       if (!found) return;  // boxed in on both sides: stay in the car
+      carDoor(activeCar.defId, {ex, ey, gz + 1.f}, 0.5f);
       player.pos = {ex, ey, gz + 0.05f};
       player.vel = {0, 0, 0};
       player.heading = activeCar.angle + 1.5707963f;
@@ -2620,6 +2758,7 @@ class Renderer {
     if (key == -2) {  // back into the car that is still rolling
       coasting = false;
       driving = true;
+      carDoor(activeCar.defId, {activeCar.pos.x, activeCar.pos.y, activeCar.pos.z + 0.5f}, 0.45f);
       return;
     }
     if (coasting) parkActiveCar();  // activeCar is about to be reused
@@ -2645,6 +2784,7 @@ class Renderer {
       parked.erase(key);
     }
     driving = true;
+    carDoor(activeCar.defId, {activeCar.pos.x, activeCar.pos.y, activeCar.pos.z + 0.5f}, 0.45f);
     cam.yaw = activeCar.angle + 1.5707963f;
     cam.pitch = -0.18f;
     auto vit = pop.vehicles.find(activeCar.defId);
@@ -2652,6 +2792,413 @@ class Renderer {
       std::string name = pop.text.get(vit->second.gameName);
       if (name.empty()) name = vit->second.gameName;
       if (!name.empty()) vehText = name, vehTimer = 3.5f;
+    }
+  }
+  // ---------------------------------------------------------------- sound
+  // Declaration order matters: the mixer is destroyed first, so its device callback stops
+  // before the music stream and banks it reads from go away.
+  sa::SfxLibrary sfx;
+  sa::MusicStream music;
+  sa::Radio radio;
+  sa::Mixer mixer;
+  bool audioReady = false, radioReady = false;
+  double audioSumMs = 0, audioMaxMs = 0;  // bench
+  float sfxVolume = 0.8f, radioVolume = 0.7f;  // Audio Setup sliders, 0..1
+  uint32_t nextTrafficUid = 1;
+  struct AudioStats {
+    int ui = 0, feet = 0, pedFeet = 0, engines = 0, horn = 0, crash = 0, pain = 0, doors = 0, skid = 0, tunes = 0;
+  } astats;
+  sa::VehicleInput lastVehIn;
+  float landedAir = 0;  // set when the player lands; seconds spent in the air
+  int loadTune[2] = {0, 0}, cityAmb = 0, windVoice[2] = {0, 0}, retuneVoice = 0;
+  float tuneLevel = 0, cityLevel = 0, windLevel = 0, retuneT = 0, radioCooldown = 0;
+  int engIdle = 0, engRev = 0, roadVoice = 0, skidVoice = 0, hornVoice = 0, skidBank = -1, skidSound = -1;
+  int carAudioModel = -1, gear = 1;
+  float engRpm = 0, engLoad = 0, engStart = 0, crashCooldown = 0, skidLevel = 0;
+  bool liftArmed = false;
+  sa::V3 prevCarVel;
+  struct DelayedSfx {
+    float t;
+    int bank, sound;
+    float vol;
+    sa::V3 pos;
+  };
+  std::vector<DelayedSfx> delayedSfx;  // e.g. a door shutting a moment after it opened
+  struct TrafficVoice {
+    int idle = 0, rev = 0;
+    bool seen = false;
+  };
+  std::unordered_map<uint32_t, TrafficVoice> trafficVoices;
+  std::unordered_map<int, int> stationByModel;  // the player's radio choice per car model
+  std::string radioText;
+  float radioTimer = 0;
+
+  const VehAudio* vehAudio(int defId) const {
+    int i = defId - 400;
+    if (i < 0 || i >= (int)(sizeof kVehAudio / sizeof kVehAudio[0])) return nullptr;
+    return &kVehAudio[i];
+  }
+  void initAudio(const std::string& dataDir, bool device) {
+    std::string err;
+    if (!sfx.open(dataDir, err)) {
+      std::fprintf(stderr, "warning: no sound: %s\n", err.c_str());
+      return;
+    }
+    radioReady = radio.open(dataDir, music, err);
+    if (!radioReady) std::fprintf(stderr, "warning: no radio: %s\n", err.c_str());
+    mixer.music = &music;
+    bool dev = device && mixer.startDevice();
+    if (device && !dev) std::fprintf(stderr, "warning: no audio output device\n");
+    for (int b : {0, 1, 2, 3, 4, 5, 6, 39, 51, 59, 60, 74, 82, 138, 144, 145, 146}) sfx.count(b);
+    audioReady = true;
+    if (!device && radioReady) {  // offline test runs: make the radio deterministic
+      auto t0 = Clock::now();
+      while (!radio.probed() && Clock::now() - t0 < std::chrono::seconds(10)) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (radio.probed())
+      std::fprintf(stderr, "radio: %d tracks with audio, %d placeholders%s\n", radio.realTracks(), radio.placeholderTracks(),
+                   radio.hasOwnMusic(1) ? "" : " (station music missing from this copy: stations play the BEATS songs)");
+    std::fprintf(stderr, "audio: %d sound banks, %.1f MB preloaded, output %s\n", sfx.banks(), sfx.bytesLoaded() / 1048576.0,
+                 dev ? "CoreAudio" : "offline");
+  }
+  int rndi(int lo, int hi) { return hi <= lo ? lo : lo + (int)(rng() % (uint32_t)(hi - lo + 1)); }
+  float rndf(float lo, float hi) {
+    std::uniform_real_distribution<float> U(lo, hi);
+    return U(rng);
+  }
+  static float smooth01(float a, float b, float x) {
+    float t = std::clamp((x - a) / (b - a), 0.f, 1.f);
+    return t * t * (3 - 2 * t);
+  }
+  int sfxPlay(int bank, int sound, float vol, float pitch = 1, int bus = sa::kBusGame, float pan = 0, bool loop = false) {
+    if (!audioReady) return 0;
+    sa::PlayDesc d;
+    d.snd = sfx.get(bank, sound);
+    d.volume = vol, d.pitch = pitch, d.bus = bus, d.pan = pan, d.loop = loop;
+    return mixer.play(d);
+  }
+  int sfxAt(int bank, int sound, const sa::V3& p, float vol, float pitch = 1, float ref = 4, float maxd = 60, bool loop = false) {
+    if (!audioReady) return 0;
+    sa::PlayDesc d;
+    d.snd = sfx.get(bank, sound);
+    d.volume = vol, d.pitch = pitch, d.loop = loop;
+    d.positional = true;
+    d.pos[0] = p.x, d.pos[1] = p.y, d.pos[2] = p.z;
+    d.refDist = ref, d.maxDist = maxd;
+    return mixer.play(d);
+  }
+  void moveVoice(int h, const sa::V3& p) {
+    float q[3] = {p.x, p.y, p.z};
+    mixer.setPos(h, q);
+  }
+  void stopVoice(int& h) {
+    if (h) mixer.stop(h);
+    h = 0;
+  }
+  // Frontend sounds are stereo pairs (left, right). GENRL bank 60: 0 back, 2 error,
+  // 4 highlight, 6 select. Bank 59: 14 info, 23 radio click.
+  void uiSound(int first, int bank = 60, float vol = 0.5f) {
+    if (!audioReady) return;
+    sfxPlay(bank, first, vol, 1, sa::kBusFrontend, -1);
+    sfxPlay(bank, first + 1, vol, 1, sa::kBusFrontend, 1);
+    astats.ui++;
+  }
+  // FEET banks: 0 generic (sounds 1-5), 1 grass, 2 gravel, 3 metal, 4 sand, 5 tile, 6 wood.
+  int footBankFor(const sa::Hit& h, float x, float y) const {
+    if (!h.hit) return 0;
+    if (h.material == 0) return radarGreen(x, y) ? 1 : 0;  // untyped lawns, as for the grass
+    const std::string& n = h.material < surfNames.size() ? surfNames[h.material] : std::string();
+    auto has = [&](const char* k) { return n.find(k) != std::string::npos; };
+    if (has("SAND")) return 4;
+    if (has("GRASS") || has("MEADOW") || has("FLOWERBED") || has("VEGETATION") || has("HEDGE") || has("BUSHY") ||
+        has("WOODLAND") || has("WOODDENSE") || has("FOREST") || has("FORREST") || has("CORNFIELD") || has("MARSH"))
+      return 1;
+    if (has("GRAVEL") || has("DIRT") || has("MUD") || has("WASTEGROUND") || has("RUBBLE") || has("ROCK") ||
+        has("MOUNTAIN") || has("RAILTRACK") || has("BUILDINGSITE") || has("JUNKYARD") || has("DUMP"))
+      return 2;
+    if (has("METAL") || has("GIRDER") || has("CONTAINER") || has("SCAFFOLD") || has("GARAGE_DOOR")) return 3;
+    if (has("WOOD") || has("FLOORBOARD") || has("CRATES")) return 6;
+    if (has("TILE") || has("KIRCHENFLOOR") || has("711FLOOR") || has("FASTFOODFLOOR") || has("GLASS")) return 5;
+    return 0;
+  }
+  void footstep(const sa::V3& p, float vol, bool isPlayer) {
+    sa::Hit h = collision.raycast({p.x, p.y, p.z + 0.4f}, {p.x, p.y, p.z - 1.2f});
+    int bank = footBankFor(h, p.x, p.y);
+    int n = sfx.count(bank);
+    if (n <= 0) return;
+    int snd = bank == 0 ? rndi(1, std::min(5, n - 1)) : rndi(0, std::min(bank == 4 ? 3 : 4, n - 1));
+    float v = vol * std::pow(10.f, rndf(-3.f, 3.f) / 20.f);
+    sfxAt(bank, snd, p, v, rndf(0.94f, 1.06f), isPlayer ? 3.f : 2.5f, isPlayer ? 40.f : 25.f);
+    (isPlayer ? astats.feet : astats.pedFeet)++;
+  }
+  // PAIN_A: 144 CJ, 145 female, 146 male (groans first, screams at the end of each bank).
+  void pedPain(const Ped& pd, bool scream) {
+    int bank = pd.female ? 145 : 146;
+    int lo = pd.female ? (scream ? 88 : 25) : (scream ? 69 : 7);
+    int hi = pd.female ? (scream ? 130 : 87) : (scream ? 100 : 68);
+    sa::V3 p = pd.body.pos;
+    p.z += 1.0f;
+    sfxAt(bank, rndi(lo, hi), p, 0.65f, rndf(0.95f, 1.05f), 4.f, 45.f);
+    astats.pain++;
+  }
+  // GENRL 138 (vehicle general): doors open 39-43, shut 32-36 by door type (light, old, new, truck, van).
+  void carDoor(int defId, const sa::V3& p, float delayShut) {
+    const VehAudio* va = vehAudio(defId);
+    static const int open[5] = {39, 41, 40, 43, 42}, shut[5] = {32, 34, 33, 36, 35};
+    int t = va && va->door >= 0 && va->door < 5 ? va->door : 2;
+    sfxAt(138, open[t], p, 0.55f, rndf(0.97f, 1.03f), 3.f, 35.f);
+    delayedSfx.push_back({delayShut, 138, shut[t], 0.6f, p});
+    astats.doors++;
+  }
+  std::string stationName(int st) {
+    if (st <= 0) return gxt("FEA_NON", "RADIO OFF");
+    std::string key = "FEA_R" + std::to_string(st - 1);
+    return gxt(key.c_str(), "RADIO");
+  }
+  void tuneRadio(int st, bool show) {
+    if (!radioReady) return;
+    radio.tune(st);
+    if (driving) stationByModel[activeCar.defId] = st;
+    if (show) radioText = stationName(st), radioTimer = 2.5f;
+    astats.tunes++;
+  }
+  // R / mouse wheel in a car: next or previous station, with the original's retune noise.
+  void nextStation(int dir) {
+    if (!driving || !radioReady || radioCooldown > 0) return;
+    radioCooldown = 0.2f;
+    tuneRadio((radio.station() + dir + sa::Radio::kStations + 1) % (sa::Radio::kStations + 1), true);
+    sfxPlay(59, 23, 0.35f);
+    retuneT = 0.45f;
+    if (!retuneVoice) retuneVoice = sfxPlay(59, 2, 0.18f, 1, sa::kBusGame, 0, true);
+  }
+  void stopCarLoops() {
+    stopVoice(engIdle), stopVoice(engRev), stopVoice(roadVoice), stopVoice(skidVoice), stopVoice(hornVoice);
+    carAudioModel = -1;
+  }
+  void updatePlayerCarAudio(float dt) {
+    if (!driving) {
+      if (carAudioModel >= 0) stopCarLoops();
+      if (radio.station() != 0) radio.tune(0);
+      return;
+    }
+    const VehAudio* va = vehAudio(activeCar.defId);
+    if (!va || va->dummyBank < 0) return;
+    const sa::HandlingData& hd = handlingFor(activeCar.defId);
+    float maxV = std::max(10.f, hd.maxVelocity / 3.6f), sp = std::fabs(activeCar.speed);
+    sa::V3 cp = activeCar.pos;
+    if (carAudioModel != activeCar.defId) {  // just got in: ignition, then the engine
+      stopCarLoops();
+      carAudioModel = activeCar.defId;
+      engStart = 0.5f, engRpm = 0, engLoad = 0, gear = 1;
+      prevCarVel = activeCar.vel;
+      sfxAt(138, 37, cp, 0.55f, 1.f, 4.f, 40.f);
+      auto it = stationByModel.find(activeCar.defId);
+      int st = it != stationByModel.end() ? it->second : (va->radio >= 1 && va->radio <= sa::Radio::kStations ? va->radio : 0);
+      tuneRadio(st, true);
+      astats.engines++;
+    }
+    if (radioReady) radio.update();
+    // Engine: idle and rev loops from the car's engine bank, pitched by a 5-gear rpm model.
+    engStart -= dt;
+    bool reversing = activeCar.speed < -0.5f;
+    float thr = std::clamp(reversing ? -lastVehIn.throttle : lastVehIn.throttle, 0.f, 1.f);
+    static const float tops[5] = {0.20f, 0.38f, 0.56f, 0.76f, 1.0f};
+    if (reversing) gear = 1;
+    else {
+      while (gear < 5 && sp > tops[gear - 1] * maxV) gear++;
+      while (gear > 1 && sp < tops[gear - 2] * maxV * 0.85f) gear--;
+    }
+    float lo = gear == 1 ? 0.f : tops[gear - 2] * maxV * 0.85f, hi = tops[gear - 1] * maxV;
+    float rpmT = std::clamp((sp - lo) / std::max(1.f, hi - lo), 0.f, 1.f);
+    if (sp < 1.5f && thr > 0.1f) rpmT = std::max(rpmT, 0.45f * thr);  // revving off the line
+    if (!activeCar.grounded && thr > 0.1f) rpmT = std::min(1.f, rpmT + 0.3f);
+    engRpm += (rpmT - engRpm) * std::min(1.f, dt * (rpmT > engRpm ? 6.f : 4.f));
+    float prevLoad = engLoad;
+    engLoad += (thr - engLoad) * std::min(1.f, dt * 5.f);
+    float on = engStart > 0 ? 0.f : std::min(1.f, -engStart * 4.f);
+    float vs = 0.6f * std::pow(10.f, va->volOffset / 20.f);
+    float idleW = 1.f - smooth01(0.05f, 0.3f, engRpm + (sp > 2.f ? 0.3f : 0.f));
+    if (!engIdle) engIdle = sfxAt(va->dummyBank, 1, cp, 0.f, 1.f, 5.f, 70.f, true);
+    if (!engRev) engRev = sfxAt(va->dummyBank, 0, cp, 0.f, 1.f, 5.f, 70.f, true);
+    mixer.set(engIdle, on * vs * idleW * (0.75f + 0.25f * engLoad), va->enginePitch * (1.f + 0.25f * engRpm));
+    mixer.set(engRev, on * vs * (1.f - idleW) * (0.45f + 0.55f * engLoad), va->enginePitch * (0.8f + 0.9f * engRpm));
+    moveVoice(engIdle, cp), moveVoice(engRev, cp);
+    // Lifting off at high revs: the bank's deceleration sound.
+    if (engLoad > 0.6f) liftArmed = true;
+    if (liftArmed && prevLoad >= 0.25f && engLoad < 0.25f && engRpm > 0.5f && va->playerBank >= 0) {
+      sfxAt(va->playerBank, 2, cp, 0.35f * vs, va->enginePitch * (0.85f + 0.3f * engRpm), 5.f, 60.f);
+      liftArmed = false;
+    }
+    // Tyres on the road, and skids (sideways slide, handbrake or locked brakes).
+    if (!roadVoice) roadVoice = sfxAt(138, 21, cp, 0.f, 1.f, 4.f, 40.f, true);
+    float road = activeCar.grounded ? std::min(1.f, sp / 25.f) : 0.f;
+    mixer.set(roadVoice, 0.28f * road, 0.6f + sp / 35.f);
+    moveVoice(roadVoice, cp);
+    float rx = std::cos(activeCar.angle), ry = std::sin(activeCar.angle);
+    float lat = std::fabs(activeCar.vel.x * rx + activeCar.vel.y * ry);
+    float skid = 0;
+    if (activeCar.grounded) {
+      skid = std::clamp((lat - 2.5f) / 6.f, 0.f, 1.f);
+      if (lastVehIn.handbrake && sp > 4.f) skid = std::max(skid, std::min(1.f, sp / 15.f));
+      if (!reversing && lastVehIn.throttle < -0.5f && activeCar.speed > 9.f) skid = std::max(skid, 0.6f);
+    }
+    skidLevel += (skid - skidLevel) * std::min(1.f, dt * 12.f);
+    if (skidLevel > 0.02f) {
+      sa::Hit g = collision.raycast({cp.x, cp.y, cp.z + 1.f}, {cp.x, cp.y, cp.z - 2.f});
+      int fb = footBankFor(g, cp.x, cp.y);
+      int want = fb == 1 || fb == 4 ? 6 : fb == 2 ? 8 : 24;  // grass/sand, gravel/dirt, tarmac
+      if (want != skidSound) stopVoice(skidVoice), skidSound = want;
+      if (!skidVoice) skidVoice = sfxAt(138, want, cp, 0.f, 1.f, 5.f, 60.f, true), astats.skid++;
+      mixer.set(skidVoice, 0.5f * skidLevel, 0.9f + 0.2f * std::min(1.f, sp / 30.f));
+      moveVoice(skidVoice, cp);
+    } else if (skidVoice) {
+      stopVoice(skidVoice);
+    }
+    // Horn while H is held: the car's horn sample at its pitch, looping its sustain.
+    if (hornHeld && !hornVoice && va->horn >= 0) {
+      hornVoice = sfxAt(74, va->horn, cp, 0.7f, va->hornPitch, 6.f, 90.f, true);
+      astats.horn++;
+    } else if (!hornHeld && hornVoice) {
+      stopVoice(hornVoice);
+    }
+    if (hornVoice) moveVoice(hornVoice, cp);
+    // Crashes: a jump in velocity no brake can produce.
+    crashCooldown -= dt;
+    float dvx = activeCar.vel.x - prevCarVel.x, dvy = activeCar.vel.y - prevCarVel.y, dvz = activeCar.vel.z - prevCarVel.z;
+    float dv = std::sqrt(dvx * dvx + dvy * dvy + dvz * dvz);
+    if (dt > 0 && dv / dt > 70.f && dv > 1.5f && crashCooldown <= 0) {
+      sfxAt(39, rndi(0x14, 0x1C), cp, std::clamp(dv / 8.f, 0.3f, 1.f), rndf(0.9f, 1.1f), 6.f, 80.f);
+      crashCooldown = 0.25f;
+      astats.crash++;
+    }
+    prevCarVel = activeCar.vel;
+  }
+  // Engines of the nearest moving traffic (the AI-car loops of each car's own bank).
+  void updateTrafficAudio() {
+    for (auto& kv : trafficVoices) kv.second.seen = false;
+    std::vector<std::pair<float, size_t>> near;
+    for (size_t i = 0; i < traffic.size(); i++) {
+      const ParkedCar& c = traffic[i].car;
+      float dx = c.pos[0] - cam.pos[0], dy = c.pos[1] - cam.pos[1], dz = c.pos[2] - cam.pos[2];
+      float d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 < 60.f * 60.f) near.push_back({d2, i});
+    }
+    std::sort(near.begin(), near.end());
+    if (near.size() > 6) near.resize(6);
+    for (auto& n : near) {
+      const TrafficCar& tc = traffic[n.second];
+      const VehAudio* va = vehAudio(tc.car.id);
+      if (!va || va->dummyBank < 0) continue;
+      TrafficVoice& tv = trafficVoices[tc.uid];
+      tv.seen = true;
+      sa::V3 p{tc.car.pos[0], tc.car.pos[1], tc.car.pos[2]};
+      if (!tv.rev) tv.rev = sfxAt(va->dummyBank, 0, p, 0.f, 1.f, 5.f, 60.f, true);
+      if (!tv.idle) tv.idle = sfxAt(va->dummyBank, 1, p, 0.f, 1.f, 5.f, 60.f, true);
+      float maxV = std::max(10.f, handlingFor(tc.car.id).maxVelocity / 3.6f);
+      float f = std::clamp(tc.speed / (maxV * 0.6f), 0.f, 1.f), mv = smooth01(0.5f, 2.5f, tc.speed);
+      float vs = 0.4f * std::pow(10.f, va->volOffset / 20.f);
+      mixer.set(tv.rev, vs * mv, va->enginePitch * (0.8f + 0.6f * f));
+      mixer.set(tv.idle, vs * (1.f - mv) * 0.8f, va->enginePitch);
+      moveVoice(tv.rev, p), moveVoice(tv.idle, p);
+    }
+    for (auto it = trafficVoices.begin(); it != trafficVoices.end();) {
+      if (it->second.seen) {
+        ++it;
+        continue;
+      }
+      stopVoice(it->second.rev), stopVoice(it->second.idle);
+      it = trafficVoices.erase(it);
+    }
+  }
+  void stopWorldLoops() {
+    stopCarLoops();
+    for (auto& kv : trafficVoices) stopVoice(kv.second.rev), stopVoice(kv.second.idle);
+    trafficVoices.clear();
+    stopVoice(cityAmb), stopVoice(windVoice[0]), stopVoice(windVoice[1]);
+    cityLevel = windLevel = 0;
+  }
+  // Called once per frame (also in menus).
+  void updateAudio(float dt) {
+    if (!audioReady) return;
+    mixer.setBusVolumes(sfxVolume, radioVolume);
+    bool paused = inMenu && gameStarted;
+    mixer.setPaused(paused);
+    mixer.setMusicGain(driving ? 1.f : 0.f);
+    float f[3], rt[3], up[3];
+    cam.basis(f, rt, up);
+    mixer.setListener(cam.pos, rt);
+    // Loading tune (GENRL 82: four stereo pairs) on the title screen and menus before a game runs.
+    float tt = inMenu && !gameStarted ? 0.45f : 0.f;
+    tuneLevel += (tt - tuneLevel) * std::min(1.f, dt * (tt > tuneLevel ? 3.f : 1.5f));
+    if (tuneLevel > 0.005f && !loadTune[0]) {
+      int seed = rndi(0, 3);
+      loadTune[0] = sfxPlay(82, 2 * seed, 0, 1, sa::kBusFrontend, -1, true);
+      loadTune[1] = sfxPlay(82, 2 * seed + 1, 0, 1, sa::kBusFrontend, 1, true);
+    }
+    if (loadTune[0]) {
+      if (tt == 0 && tuneLevel < 0.005f) stopVoice(loadTune[0]), stopVoice(loadTune[1]);
+      else mixer.set(loadTune[0], tuneLevel, 1), mixer.set(loadTune[1], tuneLevel, 1);
+    }
+    radioTimer = std::max(0.f, radioTimer - dt);
+    radioCooldown = std::max(0.f, radioCooldown - dt);
+    if (paused) return;
+    if (!walkMode || !gameStarted) {
+      stopWorldLoops();
+      if (radio.station() != 0) radio.tune(0);
+      return;
+    }
+    // Delayed one-shots (door shutting).
+    for (size_t i = 0; i < delayedSfx.size();) {
+      delayedSfx[i].t -= dt;
+      if (delayedSfx[i].t > 0) {
+        i++;
+        continue;
+      }
+      sfxAt(delayedSfx[i].bank, delayedSfx[i].sound, delayedSfx[i].pos, delayedSfx[i].vol, rndf(0.97f, 1.03f), 3.f, 35.f);
+      delayedSfx.erase(delayedSfx.begin() + (long)i);
+    }
+    // City background (frontend game bank: CITY_NOISE loop), quieter at night and out of town.
+    if (!cityAmb) cityAmb = sfxPlay(59, 0, 0, 1, sa::kBusGame, 0, true);
+    bool night = clockHours < 6.f || clockHours > 21.f;
+    float ct = (pop.cityAt(player.pos.x, player.pos.y) ? 0.1f : 0.03f) * (night ? 0.6f : 1.f) * (driving ? 0.6f : 1.f);
+    cityLevel += (ct - cityLevel) * std::min(1.f, dt * 0.7f);
+    mixer.set(cityAmb, cityLevel, 1);
+    // Wind high up or in a long fall (bank 59: 29/30 stereo loop).
+    float wt = std::clamp((player.pos.z - 120.f) / 250.f, 0.f, 0.35f);
+    if (!driving && !player.grounded) wt = std::max(wt, std::clamp((-player.vel.z - 8.f) / 25.f, 0.f, 0.5f));
+    windLevel += (wt - windLevel) * std::min(1.f, dt * 2.f);
+    if (windLevel > 0.005f) {
+      if (!windVoice[0]) windVoice[0] = sfxPlay(59, 29, 0, 1, sa::kBusGame, -1, true), windVoice[1] = sfxPlay(59, 30, 0, 1, sa::kBusGame, 1, true);
+      mixer.set(windVoice[0], windLevel, 1), mixer.set(windVoice[1], windLevel, 1);
+    } else if (windVoice[0]) {
+      stopVoice(windVoice[0]), stopVoice(windVoice[1]);
+    }
+    // Footsteps from the animations; a thump (and a groan after a long fall) on landing.
+    if (!driving && playerChar.steps && player.grounded)
+      footstep(player.pos, player.speed2d > 7.f ? 0.65f : player.speed2d > 3.5f ? 0.55f : 0.42f, true);
+    playerChar.steps = 0;
+    if (landedAir > 0) {
+      if (landedAir > 0.3f) footstep(player.pos, std::min(0.8f, 0.4f + landedAir * 0.3f), true);
+      if (landedAir > 1.2f) {
+        sa::V3 p = player.pos;
+        p.z += 1.f;
+        sfxAt(144, rndi(25, 33), p, 0.6f, 1.f, 4.f, 40.f), astats.pain++;
+      }
+      landedAir = 0;
+    }
+    for (auto& pp : peds) {
+      Ped& pd = *pp;
+      if (!pd.ch.steps) continue;
+      pd.ch.steps = 0;
+      float dx = pd.body.pos.x - cam.pos[0], dy = pd.body.pos.y - cam.pos[1];
+      if (dx * dx + dy * dy > 30.f * 30.f || !pd.body.grounded) continue;
+      footstep(pd.body.pos, pd.state == Ped::Flee ? 0.38f : 0.24f, false);
+    }
+    updatePlayerCarAudio(dt);
+    updateTrafficAudio();
+    if (retuneVoice) {
+      retuneT -= dt;
+      if (retuneT <= 0) stopVoice(retuneVoice);
     }
   }
   ~Renderer() { stopWorkers(); }
@@ -3474,6 +4021,7 @@ static void stepGame(Renderer& r, const sa::PlayerInput& in, float dt, const sa:
   auto ta = Clock::now();
   if (r.driving) {
     sa::VehicleInput vi = vehIn ? *vehIn : sa::VehicleInput{};
+    r.lastVehIn = vi;
     r.activeCar.update(r.collision, r.handlingFor(r.activeCar.defId), vi, dt);
     r.player.pos = r.activeCar.pos;
     if (std::fabs(r.activeCar.speed) > 1.5f) {
@@ -3605,7 +4153,24 @@ static float gSnapFwd = 0, gSnapStrafe = 0;
 static int gSnapSteps = 120;
 static bool gSnapSprint = false, gSnapWalk = false;
 static bool gSnapCrowd = false, gSnapDrive = false;
-static std::vector<int> gSnapKeyF;  // test hook: steps at which F is pressed
+static std::vector<int> gSnapKeyF;
+static std::string gAudioOut;  // test hook: write the sound of the scripted run to this WAV
+static bool gSnapHorn = false;  // hold the horn from step 150 (with --drivetest)
+static void writeWav(const std::string& path, const std::vector<float>& st, int rate) {
+  FILE* f = std::fopen(path.c_str(), "wb");
+  if (!f) return;
+  uint32_t n = (uint32_t)(st.size() / 2), bytes = n * 4, r32 = (uint32_t)rate, br = r32 * 4, v32;
+  uint16_t v16;
+  std::fwrite("RIFF", 1, 4, f), v32 = 36 + bytes, std::fwrite(&v32, 4, 1, f), std::fwrite("WAVEfmt ", 1, 8, f);
+  v32 = 16, std::fwrite(&v32, 4, 1, f), v16 = 1, std::fwrite(&v16, 2, 1, f), v16 = 2, std::fwrite(&v16, 2, 1, f);
+  std::fwrite(&r32, 4, 1, f), std::fwrite(&br, 4, 1, f), v16 = 4, std::fwrite(&v16, 2, 1, f), v16 = 16, std::fwrite(&v16, 2, 1, f);
+  std::fwrite("data", 1, 4, f), std::fwrite(&bytes, 4, 1, f);
+  for (float x : st) {
+    int16_t sm = (int16_t)std::lround(std::clamp(x, -1.f, 1.f) * 32767);
+    std::fwrite(&sm, 2, 1, f);
+  }
+  std::fclose(f);
+}  // test hook: steps at which F is pressed
 static int gSaveTest = -1;  // test hook: save to this slot after the steps, move away, load it back  // test hooks: peds lined up ahead; start in a car at full throttle
 static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
   MTLTextureDescriptor* cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -3623,6 +4188,9 @@ static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
   dd.storageMode = MTLStorageModePrivate;
   id<MTLTexture> depth = [r.device newTextureWithDescriptor:dd];
   float aspect = (float)w / h;
+  std::vector<float> wav, blk(sa::Mixer::kRate / 60 * 2);
+  bool audio = !gAudioOut.empty() && r.audioReady;
+  if (audio) r.gameStarted = r.gameStarted || !r.inMenu, r.mixer.offlineWait = true;
   if (r.walkMode) {
     sa::PlayerInput idle;
     idle.camYaw = r.cam.yaw;
@@ -3671,12 +4239,32 @@ static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
         }
       sa::VehicleInput full;
       full.throttle = 1;
+      r.hornHeld = gSnapHorn && r.driving && i >= 150 && i < 200;
       stepGame(r, idle, 1 / 60.f, r.driving && gSnapDrive ? &full : nullptr);
+      if (audio) {
+        r.updateAudio(1 / 60.f);
+        r.mixer.render(blk.data(), (int)blk.size() / 2);
+        wav.insert(wav.end(), blk.begin(), blk.end());
+      }
       if (i == 1) {  // load the parked and traffic cars' models before the peds start walking about
         for (auto& kv : r.parked) r.loadModel(kv.second.id);
         for (auto& tc : r.traffic) r.loadModel(tc.car.id);
       }
     }
+  }
+  if (audio) {
+    writeWav(gAudioOut, wav, sa::Mixer::kRate);
+    double sum = 0;
+    float pk = 0;
+    for (float x : wav) sum += x * x, pk = std::max(pk, std::fabs(x));
+    auto& a = r.astats;
+    std::fprintf(stderr,
+                 "audio: %.1f s to %s, rms %.3f peak %.3f; ui %d, CJ steps %d, ped steps %d, engines %d, horn %d, crash %d, "
+                 "pain %d, doors %d, skids %d, radio tunes %d (station %d, %s, %.1f s of radio mixed), voices now %d\n",
+                 wav.size() / 2.0 / sa::Mixer::kRate, gAudioOut.c_str(), std::sqrt(sum / std::max<size_t>(1, wav.size())), pk, a.ui,
+                 a.feet, a.pedFeet, a.engines, a.horn, a.crash, a.pain, a.doors, a.skid, a.tunes, r.radio.station(),
+                 r.radio.hasOwnMusic(r.radio.station()) ? "own music" : "BEATS fallback", r.mixer.musicSeconds(),
+                 r.mixer.activeVoices());
   }
   if (!gSnapKeyF.empty())
     std::fprintf(stderr, "vehicle: %s, car %.1f %.1f speed %.1f, parked %zu, player %.1f %.1f\n",
@@ -3787,7 +4375,8 @@ static void setCapture(bool on) {
     if (k == 47) r.clockHours = std::fmod(r.clockHours + 1.0f, 24.0f);   // .  +1 hour
     if (k == 43) r.clockHours = std::fmod(r.clockHours + 23.0f, 24.0f);  // ,  -1 hour
     if (k == 17) r.clockRunning = !r.clockRunning;                       // T  freeze / resume time
-    if (k == 4) r.hudOn = !r.hudOn;                                      // H  show / hide HUD
+    if (k == 4 && !r.driving) r.hudOn = !r.hudOn;                        // H  show / hide HUD (horn in a car)
+    if (k == 15 && r.driving) r.nextStation(1);                          // R  next radio station
     if (k == 5) r.grassOn = !r.grassOn;                                  // G  grass on / off
     if (k == 35) r.pedsOn = !r.pedsOn;                                   // P  pedestrians on / off
     if (k == 9) r.carsOn = !r.carsOn;                                    // V  parked cars on / off
@@ -3822,6 +4411,8 @@ static void setCapture(bool on) {
   Renderer& r = *self.renderer;
   if (r.inMenu && r.page == Renderer::Page::Map)
     r.mapZoom = std::clamp(r.mapZoom * (e.scrollingDeltaY > 0 ? 1.1f : 1 / 1.1f), 1.f, 6.f);
+  else if (!r.inMenu && r.driving && std::fabs(e.scrollingDeltaY) > 0.5)
+    r.nextStation(e.scrollingDeltaY > 0 ? -1 : 1);  // wheel: previous / next station
 }
 - (void)look:(NSEvent*)e {
   if (!gCaptured) return;
@@ -3918,6 +4509,7 @@ static void setCapture(bool on) {
     vi.throttle = (has(13) || has(126) ? 1.f : 0.f) - (has(1) || has(125) ? 1.f : 0.f);
     vi.steer = (has(0) || has(123) ? 1.f : 0.f) - (has(2) || has(124) ? 1.f : 0.f);
     vi.handbrake = has(49);
+    r.hornHeld = has(4);
     stepGame(r, unused, dt, &vi);
   } else if (r.walkMode) {
     sa::PlayerInput in;
@@ -3942,6 +4534,14 @@ static void setCapture(bool on) {
     if (has(14) || has(49)) mv[2] += 1;  // E / Space
     if (has(12) || has(8)) mv[2] -= 1;   // Q / C
     for (int k = 0; k < 3; k++) c.pos[k] += mv[k] * speed;
+  }
+  if (!r.driving) r.hornHeld = false;
+  r.updateAudio(dt);
+  static bool audioLogged = false;
+  if (!audioLogged && r.audioReady && r.mixer.renderedSeconds() > 3.0) {
+    audioLogged = true;
+    std::fprintf(stderr, "audio: output running (%.1f s rendered, %d voices, peak %.2f)\n", r.mixer.renderedSeconds(),
+                 r.mixer.activeVoices(), r.mixer.peak());
   }
 
   MTLRenderPassDescriptor* rp = v.currentRenderPassDescriptor;
@@ -3988,6 +4588,7 @@ static int runBench(Renderer& r, int frames, int w, int h, const std::string& sh
   dd.storageMode = MTLStorageModePrivate;
   id<MTLTexture> depth = [r.device newTextureWithDescriptor:dd];
   r.startWorkers(3);
+  if (r.audioReady) r.gameStarted = true;
   std::vector<double> cpu, gpu;
   struct Spike { double ms; int frame, pending, visible, tufts; double prof[7]; double step[3]; };
   std::vector<Spike> spikes;
@@ -4003,6 +4604,14 @@ static int runBench(Renderer& r, int frames, int w, int h, const std::string& sh
         r.cam.yaw += 0.004f;  // slowly curve around the neighbourhood
         in.camYaw = r.cam.yaw;
         stepGame(r, in, 1 / 60.f);
+        if (r.audioReady) {  // --audio: game-side sound update plus one frame of mixing (normally on the audio thread)
+          auto ta = Clock::now();
+          r.updateAudio(1 / 60.f);
+          static std::vector<float> blk(sa::Mixer::kRate / 60 * 2);
+          r.mixer.render(blk.data(), (int)blk.size() / 2);
+          double ams = std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
+          r.audioSumMs += ams, r.audioMaxMs = std::max(r.audioMaxMs, ams);
+        }
       } else {
         float f[3];
         r.cam.forward(f);
@@ -4048,6 +4657,9 @@ static int runBench(Renderer& r, int frames, int w, int h, const std::string& sh
                 spikes[k].prof[0], spikes[k].prof[1], spikes[k].prof[2], spikes[k].prof[3], spikes[k].prof[4],
                 spikes[k].prof[5], spikes[k].prof[6], spikes[k].step[0], spikes[k].step[1], spikes[k].step[2]);
   std::printf("grass+procobj update ms: avg %.3f, max grass %.2f procobj %.2f\n", r.scatterSumMs / std::max(1, frames), r.scatterMaxMs, r.procMaxMs);
+  if (r.audioReady)
+    std::printf("audio update+mix ms: avg %.3f, max %.2f (%d CJ steps, %d ped steps)\n", r.audioSumMs / std::max(1, frames), r.audioMaxMs,
+                r.astats.feet, r.astats.pedFeet);
   std::printf("end: player %.1f %.1f %.1f grounded=%d, %d models loaded\n", r.player.pos.x, r.player.pos.y,
               r.player.pos.z, r.player.grounded, r.loadedModels);
   if (!shot.empty()) {
@@ -4094,6 +4706,8 @@ int main(int argc, const char** argv) {
       else if (a == "--savetest" && i + 1 < argc) gSaveTest = std::atoi(argv[++i]) - 1;
       else if (a == "--drivetest") gSnapDrive = true;
       else if (a == "--keyf" && i + 1 < argc) gSnapKeyF.push_back(std::atoi(argv[++i]));
+      else if (a == "--audio" && i + 1 < argc) gAudioOut = argv[++i];
+      else if (a == "--horn") gSnapHorn = true;
       else if (a == "--walkslow") gSnapWalk = true;
       else if (a == "--player" && i + 2 < argc) playerX = (float)std::atof(argv[++i]), playerY = (float)std::atof(argv[++i]), playerSet = true;
       else if (a == "--yaw" && i + 1 < argc) yawArg = (float)std::atof(argv[++i]), yawSet = true;
@@ -4135,17 +4749,20 @@ int main(int argc, const char** argv) {
     } else if (!camSet) {
       teleport(r->cam, spot);
     }
+    if (!gAudioOut.empty()) r->initAudio(dataDir, false);
     if (bench) return runBench(*r, bench, snapW, snapH, snapshot);
     if (!menuArg.empty()) {
       static const std::pair<const char*, Renderer::Page> pages[] = {
           {"title", Renderer::Page::Title},     {"main", Renderer::Page::Main},       {"pause", Renderer::Page::Pause}, {"load", Renderer::Page::LoadGame}, {"save", Renderer::Page::SaveGame},
           {"start", Renderer::Page::StartGame}, {"options", Renderer::Page::Options}, {"display", Renderer::Page::Display},
-          {"controls", Renderer::Page::Controls}, {"map", Renderer::Page::Map},       {"quit", Renderer::Page::ConfirmQuit}};
+          {"controls", Renderer::Page::Controls}, {"map", Renderer::Page::Map},       {"quit", Renderer::Page::ConfirmQuit},
+          {"audio", Renderer::Page::Audio}};
       for (auto& pg : pages)
         if (menuArg == pg.first) r->openMenu(pg.second), r->pageTime = 1.5f;
     }
     if (!snapshot.empty()) return runSnapshot(*r, snapshot, snapW, snapH);
     r->startWorkers(3);
+    r->initAudio(dataDir, true);
     if (!skipMenu) r->openMenu(Renderer::Page::Title);
     else r->gameStarted = true;
 

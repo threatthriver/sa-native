@@ -54,10 +54,15 @@ Order is by visual and playable payoff. `[x]` = done and verified, `[ ]` = not s
 - [ ] Car enter/exit animations (ped.ifp CAR_* clips, doors opening), drivers in traffic cars and carjacking
 - [ ] Pedestrians and traffic (paths*.ipl, popcycle.dat)
 - [ ] Combat, weapons, health, wanted level
-- [ ] Sound effects and radio
+- [x] Sound effects and radio: SFX banks + software mixer on CoreAudio; menus, loading tune, footsteps
+  by surface, car engines/doors/horn/skids/crashes/road noise, traffic engines, ped pain, ambience, wind;
+  radio stations from audio/streams (system Vorbis decoder), BEATS fallback for stripped copies.
+  Still missing: ped speech (SPC_* banks), police scanner, weapon sounds, interior ambience streams,
+  per-vehicle sounds for bikes/boats/aircraft, Doppler, reverb in tunnels
 - [ ] Particles and effects (effects.fxp)
 - [ ] Weather (rain, fog, storms)
 - [ ] Interiors
-- [ ] Audio setup page; save points at the other safehouses
+- [x] Audio setup page (radio/SFX volume, station)
+- [ ] Save points at the other safehouses
 - [ ] Mission script VM (main.scm), cutscenes
 - [ ] Gamepad support

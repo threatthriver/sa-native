@@ -23,8 +23,8 @@ with the game's menu art (fronten2/3.txd), fonts and text from american.gxt.
 - Main menu: Start Game (New Game; Load Game is greyed out until saving exists), Options, Quit Game
 - Esc in game opens the pause menu: Resume, Map (full radar map with the player blip, zoom with + / - or
   the scroll wheel), Start New Game, Options, Quit Game (with the original confirmation text)
-- Options: Display Setup (brightness, draw distance, frame limiter, HUD, grass, pedestrians, parked cars)
-  and Controller Setup (key list)
+- Options: Display Setup (brightness, draw distance, frame limiter, HUD, grass, pedestrians, parked cars),
+  Controller Setup (key list) and Audio Setup (radio volume, SFX volume, radio station)
 - Keyboard (arrows or W/S, Enter, Esc) and mouse (hover and click, game cursor) both work
 
 `--nomenu` skips straight into the game. `--snapshot out.png --menu main|pause|options|display|controls|map|quit|title`
@@ -47,7 +47,9 @@ renders a menu page offscreen.
 | [ / ] | Draw distance | same |
 | , / . | Time back / forward one hour | same |
 | T | Freeze or resume the clock | same |
-| G / H | Grass on or off / HUD on or off | same |
+| G / H | Grass on or off / HUD on or off (H is the horn in a car) | same |
+| H (in a car) | Horn | |
+| R / mouse wheel (in a car) | Next / previous radio station (wheel), next station (R) | |
 | P / V | Pedestrians on or off / parked cars on or off | same |
 
 ## Offscreen test render
@@ -61,11 +63,25 @@ renders a menu page offscreen.
 Other flags: `--player X Y` (start on foot there), `--yaw R`, `--hour H`, `--nohud`, `--nograss`, `--nopeds`,
 `--nocars`. Close the live game window before benchmarking; it competes for the CPU and GPU.
 
+`--audio out.wav` (with `--snapshot` or `--bench`) runs the sound offline and writes what a player would
+hear to a WAV, with counts of footsteps, engines, horns, crashes, pain, doors, skids and radio audio.
+`--horn` holds the horn for a moment during `--drivetest`. `tools/audiotest.cpp` checks the sound banks,
+the mixer and the radio decoder on their own.
+
 `tools/selftest.cpp` parses every map file, model and texture. `tools/phystest.cpp` drops the player at
 Grove Street and checks standing, running and jumping against the real collision data. `tools/poptest.cpp`
 checks the vehicle, ped, colour, car-generator, zone and GXT loaders, and that every car model gets its wheels.
 
 ## What is implemented
+- Sound from the game's own files: SFX banks (audio/SFX packages via BankLkup.dat, 16-bit PCM), mixed in
+  software and played through CoreAudio. Menu highlight/select/back/error sounds, the loading tune on the
+  title screen, footsteps by ground surface for CJ and pedestrians (found from the walk animations), car
+  ignition, doors, engine idle/rev loops per model with a 5-gear rpm model, lift-off, road noise, skids,
+  horns, crashes, nearby traffic engines, ped pain/screams, CJ landing, city background and wind. Radio:
+  the encrypted audio/streams tracks are decoded with the system Ogg Vorbis codec; each car tunes its
+  original default station, R / wheel retunes, the station name shows at the top. If a copy's station
+  tracks are stripped placeholders (as in the copy this was built with: 1,906 of 1,922 tracks are 1.2 s
+  stubs), the stations play the full songs from BEATS instead.
 
 - IMG v2 archives (memory-mapped), gta.dat, IDE (objs, tobj, anim, txdp), text and binary IPL
 - RenderWare DFF models (geometry, prelighting, UVs, materials, bin-mesh strips)
