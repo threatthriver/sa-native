@@ -407,8 +407,10 @@ class Renderer {
     pd.fragmentFunction = [lib newFunctionWithName:@"fmain"];
     pd.vertexDescriptor = vd;
     pd.colorAttachments[0].pixelFormat = colorFmt;
+    pd.colorAttachments[1].pixelFormat = MTLPixelFormatR32Float;  // scene distance (tile memory)
     pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
     opaquePso = [device newRenderPipelineStateWithDescriptor:pd error:&e];
+    pd.colorAttachments[1].writeMask = MTLColorWriteMaskNone;  // only opaque geometry records distance
     pd.colorAttachments[0].blendingEnabled = YES;
     pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
     pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
@@ -443,12 +445,16 @@ class Renderer {
     sd.vertexFunction = [lib newFunctionWithName:@"vsky"];
     sd.fragmentFunction = [lib newFunctionWithName:@"fsky"];
     sd.colorAttachments[0].pixelFormat = colorFmt;
+    sd.colorAttachments[1].pixelFormat = MTLPixelFormatR32Float;
+    sd.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
     sd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
     skyPso = [device newRenderPipelineStateWithDescriptor:sd error:&e];
     {
       MTLRenderPipelineDescriptor* hd = [MTLRenderPipelineDescriptor new];
       hd.vertexFunction = [lib newFunctionWithName:@"vhud"];
       hd.colorAttachments[0].pixelFormat = colorFmt;
+      hd.colorAttachments[1].pixelFormat = MTLPixelFormatR32Float;
+      hd.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
       hd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
       hd.colorAttachments[0].blendingEnabled = YES;
       hd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
@@ -1480,7 +1486,28 @@ class Renderer {
     pageTime += dt;
     if (page == Page::Title && pageTime > 4.0f) page = Page::Main, pageTime = 0;
   }
+  // Memoryless R32Float target holding camera distance of opaque pixels; water
+  // reads it in-tile for the shoreline fade. Every pass using the shared
+  // pipelines needs it attached because the pipelines declare it.
+  id<MTLTexture> sceneDistTex;
+  void attachSceneDist(MTLRenderPassDescriptor* rp) {
+    id<MTLTexture> c = rp.colorAttachments[0].texture;
+    if (!sceneDistTex || sceneDistTex.width != c.width || sceneDistTex.height != c.height) {
+      MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
+                                                                                    width:c.width
+                                                                                   height:c.height
+                                                                                mipmapped:NO];
+      td.usage = MTLTextureUsageRenderTarget;
+      td.storageMode = MTLStorageModeMemoryless;
+      sceneDistTex = [device newTextureWithDescriptor:td];
+    }
+    rp.colorAttachments[1].texture = sceneDistTex;
+    rp.colorAttachments[1].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[1].clearColor = MTLClearColorMake(1e6, 0, 0, 0);
+    rp.colorAttachments[1].storeAction = MTLStoreActionDontCare;
+  }
   void encodeMenu(id<MTLCommandBuffer> cb, MTLRenderPassDescriptor* rp) {
+    attachSceneDist(rp);
     rp.colorAttachments[0].loadAction = MTLLoadActionClear;
     rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
     rp.depthAttachment.loadAction = MTLLoadActionClear;
@@ -3058,6 +3085,7 @@ class Renderer {
 
     encodeShadowMap(cb, fu);
     lastShadowStrength = fu.shadowParams[0];
+    attachSceneDist(rp);
     rp.colorAttachments[0].loadAction = MTLLoadActionClear;
     rp.depthAttachment.loadAction = MTLLoadActionClear;
     rp.depthAttachment.clearDepth = 0.0;

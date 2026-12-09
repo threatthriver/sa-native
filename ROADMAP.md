@@ -43,7 +43,7 @@ Order is by visual and playable payoff. `[x]` = done and verified, `[ ]` = not s
   surface types, the game's txgrass textures on grass{slot}_{model} meshes); lawns keep the radar-gated
   grass. Bushes, rocks, cacti and trees from `procobj.dat` (95 rules) scattered on P_* surfaces
   around the player. Still missing: collision for procedural objects, wind bending.
-- [ ] Shoreline fade on water
+- [x] Shoreline fade on water (opaque pass writes camera distance to a memoryless R32Float target; water reads it in-tile)
 - [ ] Ped variety: load more of the generic ped models (needed for pedestrians anyway)
 
 ## Later

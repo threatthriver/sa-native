@@ -88,7 +88,13 @@ fragment void fshadowcast(SCOut in [[stage_in]], texture2d<float> tex [[texture(
   if (tex.sample(smp, in.uv).a < 0.45) discard_fragment();
 }
 
-fragment float4 fmain(VOut in [[stage_in]], constant Frame& f [[buffer(1)]], constant Draw& d [[buffer(2)]],
+// Colour plus linear camera distance; the second target stays in tile memory and
+// lets the water read what lies under it (shoreline fade) without a depth copy.
+struct MainOut {
+  float4 c [[color(0)]];
+  float dist [[color(1)]];
+};
+fragment MainOut fmain(VOut in [[stage_in]], constant Frame& f [[buffer(1)]], constant Draw& d [[buffer(2)]],
                       texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]],
                       depth2d<float> shadowMap [[texture(1)]]) {
   float4 t = tex.sample(smp, in.uv);
@@ -117,13 +123,17 @@ fragment float4 fmain(VOut in [[stage_in]], constant Frame& f [[buffer(1)]], con
     rgb = mix(rgb, refl, fres) + spec * float3(1.0, 0.95, 0.85) * 0.8;
   }
   rgb = applyFog(rgb, in.world, f);
-  return float4(rgb, d.flags.y != 0 ? 1.0 : c.a);
+  MainOut o;
+  o.c = float4(rgb, d.flags.y != 0 ? 1.0 : c.a);
+  o.dist = distance(in.world, f.camPos.xyz);
+  return o;
 }
 
 // ---- water: analytic waves, sky reflection, sun glint ----
 
 
-fragment float4 fwater(VOut in [[stage_in]], constant Frame& f [[buffer(1)]], constant Draw& d [[buffer(2)]]) {
+fragment float4 fwater(VOut in [[stage_in]], constant Frame& f [[buffer(1)]], constant Draw& d [[buffer(2)]],
+                       float sceneDist [[color(1)]]) {
   float2 p = in.world.xy;
   float t = f.fogRange.z;
   float dist = distance(in.world, f.camPos.xyz);
@@ -146,8 +156,18 @@ fragment float4 fwater(VOut in [[stage_in]], constant Frame& f [[buffer(1)]], co
   float3 h = normalize(L + v);
   float spec = pow(saturate(dot(n, h)), 300.0) * f.lightScale.w * smoothstep(0.0, 0.1, L.z);
   float3 rgb = mix(base, refl, fres) + spec * float3(1.0, 0.93, 0.78) * 1.5;
+  // Shoreline: how deep the bottom is under this point, from the distance the
+  // opaque pass stored. Shallow water turns clear and gets a thin foam band.
+  float thick = max(sceneDist - dist, 0.0);
+  float depth = thick * max(abs(v.z), 0.08);
+  float shore = smoothstep(0.0, 1.6, depth);
+  float foamWave = 0.5 + 0.5 * sin(t * 1.7 + dot(p, float2(0.31, 0.27)));
+  float foam = (1.0 - smoothstep(0.05, 0.35 + 0.25 * foamWave, depth)) * smoothstep(0.0, 0.04, depth);
+  rgb = mix(rgb, float3(0.92, 0.95, 0.96) * f.lightScale.rgb, foam * 0.55 * fade);
   rgb = applyFog(rgb, in.world, f);
-  return float4(rgb, f.waterCol.a * 0.92 + fres * 0.08);
+  float a = f.waterCol.a * 0.92 + fres * 0.08;
+  a = mix(a * shore, 1.0, foam * 0.55 * fade);
+  return float4(rgb, a);
 }
 
 // ---- soft blob shadow under characters ----
