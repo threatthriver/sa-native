@@ -1006,9 +1006,9 @@ void TrafficSim::stepCar(TrafficAgent& a, const std::vector<TrafficAgent*>& cars
   }
   a.speed = vNew;
   a.stillT = vNew < 0.1f ? a.stillT + dt : 0.f;
-  if (logOn && a.stillT >= 20.f && a.stillT - dt < 20.f) {
-    stats.stuck20++;
-    std::fprintf(stderr, "traffic stuck 20 s: car %u at %.1f %.1f why %d (lead kind %d gap %.1f, stop %.1f), claims %u %u\n", a.uid, a.x, a.y, a.why,
+  if (logOn && a.stillT >= 30.f && a.stillT - dt < 30.f) {
+    stats.stuck30++;
+    std::fprintf(stderr, "traffic stuck 30 s: car %u at %.1f %.1f why %d (lead kind %d gap %.1f, stop %.1f), claims %u %u\n", a.uid, a.x, a.y, a.why,
                  leadKind, gap, stopAt < 1e8f ? stopAt - front : -1.f, a.claims[0], a.claims[1]);
   }
 
@@ -1115,7 +1115,7 @@ void TrafficSim::report() const {
                s.minGap > 1e8f ? -1.f : s.minGap, s.overlapFrames, s.overlapPairs, s.playerOverlapFrames, s.parkedOverlapFrames);
   std::fprintf(stderr, "trafficlog player car: in a car's way %ld car-frames (braking for it), closest bumper gap %.2f m\n", s.playerYieldFrames,
                s.playerMinGap > 1e8f ? -1.f : s.playerMinGap);
-  std::fprintf(stderr, "trafficlog stuck: %d cars stood still for 20 s or more\n", s.stuck20);
+  std::fprintf(stderr, "trafficlog stuck: %d cars stood still for 30 s or more (a red light is at most ~17 s)\n", s.stuck30);
   std::fprintf(stderr, "trafficlog junctions: %d passed, red-light violations %d, stops at red %d\n", s.junctions, s.redViolations, s.redStops);
   std::fprintf(stderr, "trafficlog speeds: mean %.1f m/s (%.0f km/h) while moving, max %.1f m/s; max lateral accel %.2f m/s2, max braking %.2f m/s2, hard-brake car-frames %ld\n",
                s.speedN ? s.speedSum / s.speedN : 0.0, s.speedN ? s.speedSum / s.speedN * 3.6 : 0.0, s.speedMax, s.maxLatAcc, s.maxDecel,

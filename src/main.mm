@@ -2491,7 +2491,7 @@ class Renderer {
     v.px = player.pos.x, v.py = player.pos.y;
     return v;
   }
-  // Footprint and wheelbase from the car's model once it is loaded.
+  // Half footprint of a car model once it is loaded (keeps the defaults before that).
   void trafficSize(int defId, float& halfW, float& halfL) const {
     auto it = models.find(defId);
     if (it == models.end() || it->second.state != 1) return;

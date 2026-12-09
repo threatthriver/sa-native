@@ -95,7 +95,7 @@ struct TrafficStats {
   int redViolations = 0, redStops = 0, junctions = 0;
   int spawns = 0, despawns = 0, despawnsInView = 0, lostCars = 0, deadEnds = 0;
   float viewDespawnMinDist = 1e9f;
-  int stuck20 = 0;  // cars that stood still for 20 s
+  int stuck30 = 0;  // cars that stood still for 30 s
   long playerYieldFrames = 0;  // traffic braking for the player's car
   float playerMinGap = 1e9f;
   double speedSum = 0;
