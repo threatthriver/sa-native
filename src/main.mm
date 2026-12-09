@@ -2685,9 +2685,140 @@ class Renderer {
     coasting = false;
   }
   void updateCoastingCar(float dt) {
+    updateShovedCars(dt);
     if (!coasting || driving) return;
     activeCar.update(collision, handlingFor(activeCar.defId), sa::VehicleInput{}, dt);
-    if (activeCar.grounded && std::fabs(activeCar.speed) < 0.3f) parkActiveCar();
+    collideActiveCar();
+    if ((activeCar.grounded || activeCar.atRest) && std::fabs(activeCar.speed) < 0.3f) parkActiveCar();
+  }
+  // ---------------------------------------------------------------- car-vs-car collision
+  // Parked and traffic cars have no physics of their own; when the player's (or the rolling) car
+  // hits one it gets a slide velocity here that friction then takes away.
+  struct CarShove {
+    float vx = 0, vy = 0, w = 0;
+  };
+  std::unordered_map<int, CarShove> parkedShove;          // parked key -> slide
+  std::unordered_map<uint32_t, CarShove> trafficShove;    // traffic uid -> slide
+  std::unordered_map<uint32_t, float> trafficStun;        // traffic uid -> seconds since it was hit
+  sa::CarBox carBoxOf(const ParkedCar& pc, const GpuModel& gm, const CarShove* sh, float fwdSpeed) const {
+    sa::CarBox b;
+    float c = std::cos(pc.angle), s = std::sin(pc.angle);
+    float lx = 0.5f * (gm.bmin[0] + gm.bmax[0]), ly = 0.5f * (gm.bmin[1] + gm.bmax[1]);
+    b.centre = {pc.pos[0] + lx * c - ly * s, pc.pos[1] + lx * s + ly * c, pc.pos[2] + 0.5f * (gm.bmin[2] + gm.bmax[2])};
+    b.yaw = pc.angle;
+    for (int k = 0; k < 3; k++) b.half[k] = std::max(0.3f, 0.5f * (gm.bmax[k] - gm.bmin[k]));
+    const sa::HandlingData& hd = handlingFor(pc.id);
+    b.mass = std::max(200.f, hd.mass);
+    b.inertia = std::max(hd.turnMass, b.mass * 0.8f);
+    b.vel = {-s * fwdSpeed + (sh ? sh->vx : 0.f), c * fwdSpeed + (sh ? sh->vy : 0.f), 0};
+    b.angVel = sh ? sh->w : 0.f;
+    return b;
+  }
+  // Called right after activeCar.update (driving or rolling driverless).
+  void collideActiveCar() {
+    const sa::HandlingData& hd = handlingFor(activeCar.defId);
+    float reach = activeCar.halfL + 7.f;
+    auto near = [&](const ParkedCar& pc) {
+      float dx = pc.pos[0] - activeCar.pos.x, dy = pc.pos[1] - activeCar.pos.y;
+      return dx * dx + dy * dy < reach * reach && std::fabs(pc.pos[2] - activeCar.pos.z) < 6.f;
+    };
+    for (auto& kv : parked) {
+      ParkedCar& pc = kv.second;
+      if (!near(pc)) continue;
+      auto it = models.find(pc.id);
+      if (it == models.end() || it->second.state != 1) continue;
+      if (!pc.placed) settleCar(pc, it->second);  // normally done when it is first drawn
+      if (std::fabs(pc.pos[2] - activeCar.pos.z) > 4.f) continue;
+      auto sit = parkedShove.find(kv.first);
+      sa::CarBox b = carBoxOf(pc, it->second, sit == parkedShove.end() ? nullptr : &sit->second, 0.f);
+      sa::CarHit hit = activeCar.collideBox(hd, b);
+      if (!hit.hit) continue;
+      CarShove& sh = parkedShove[kv.first];
+      sh.vx += hit.impulse.x / b.mass, sh.vy += hit.impulse.y / b.mass, sh.w += hit.yawImpulse / b.inertia;
+      pc.pos[0] += hit.push.x, pc.pos[1] += hit.push.y;
+      if (physLog())
+        std::fprintf(stderr, "car hit parked %d: depth %.2f m, impulse %.0f N s, my speed %.1f, it now at %.1f %.1f sliding %.1f m/s\n",
+                     kv.first, hit.depth, std::hypot(hit.impulse.x, hit.impulse.y), activeCar.speed, pc.pos[0], pc.pos[1],
+                     std::hypot(sh.vx, sh.vy));
+    }
+    for (auto& tc : traffic) {
+      if (!tc.car.placed || !near(tc.car) || std::fabs(tc.car.pos[2] - activeCar.pos.z) > 4.f) continue;
+      auto it = models.find(tc.car.id);
+      if (it == models.end() || it->second.state != 1) continue;
+      auto sit = trafficShove.find(tc.uid);
+      sa::CarBox b = carBoxOf(tc.car, it->second, sit == trafficShove.end() ? nullptr : &sit->second, tc.speed);
+      sa::CarHit hit = activeCar.collideBox(hd, b);
+      if (!hit.hit) continue;
+      // The AI's own speed stops; the knock carries on as a slide.
+      float fx = -std::sin(tc.car.angle), fy = std::cos(tc.car.angle);
+      float vx = b.vel.x + hit.impulse.x / b.mass, vy = b.vel.y + hit.impulse.y / b.mass;
+      CarShove& sh = trafficShove[tc.uid];
+      tc.speed = std::clamp(vx * fx + vy * fy, 0.f, tc.speed) * 0.5f;
+      sh.vx = vx - fx * tc.speed, sh.vy = vy - fy * tc.speed;
+      sh.w += hit.yawImpulse / b.inertia;
+      trafficStun[tc.uid] = 0;
+      tc.car.pos[0] += hit.push.x, tc.car.pos[1] += hit.push.y;
+      if (physLog())
+        std::fprintf(stderr, "car hit traffic %u: depth %.2f m, impulse %.0f N s, my speed %.1f, its speed %.1f slide %.1f m/s\n", tc.uid,
+                     hit.depth, std::hypot(hit.impulse.x, hit.impulse.y), activeCar.speed, tc.speed, std::hypot(sh.vx, sh.vy));
+    }
+  }
+  static bool physLog() {  // SA_PHYSLOG=1: print car-vs-car contacts (test runs)
+    static const bool on = std::getenv("SA_PHYSLOG") != nullptr;
+    return on;
+  }
+  // Moves knocked parked/traffic cars until friction stops them, and holds hit traffic cars back.
+  void updateShovedCars(float dt) {
+    auto slide = [&](ParkedCar& pc, CarShove& sh) {
+      float sp = std::hypot(sh.vx, sh.vy);
+      if (sp > 0.01f) {
+        float nx = pc.pos[0] + sh.vx * dt, ny = pc.pos[1] + sh.vy * dt, z = pc.pos[2];
+        auto it = models.find(pc.id);
+        float half = it != models.end() ? 0.5f * (it->second.bmax[0] - it->second.bmin[0]) : 1.f;
+        float ex = sh.vx / sp * half, ey = sh.vy / sp * half;
+        if (collision.raycast({pc.pos[0], pc.pos[1], z}, {nx + ex, ny + ey, z}).hit) {
+          sh.vx = sh.vy = 0;  // stopped by a wall
+        } else {
+          pc.pos[0] = nx, pc.pos[1] = ny;
+          sa::Hit h;
+          float gz;
+          if (it != models.end() && it->second.state == 1 && groundAt(nx, ny, z + 1.5f, z - 4.f, h, gz))
+            pc.pos[2] = gz - it->second.minZ;
+        }
+        float dec = std::min(sp, 5.5f * dt) / sp;  // tyres scrubbing sideways / brakes on
+        sh.vx -= sh.vx * dec, sh.vy -= sh.vy * dec;
+      }
+      pc.angle = std::remainder(pc.angle + sh.w * dt, 6.2831853f);
+      sh.w *= std::exp(-2.5f * dt);
+      if (std::fabs(sh.w) < 0.01f) sh.w = 0;
+      return std::hypot(sh.vx, sh.vy) > 0.01f || sh.w != 0;
+    };
+    for (auto it = parkedShove.begin(); it != parkedShove.end();) {
+      auto pit = parked.find(it->first);
+      if (pit == parked.end() || !slide(pit->second, it->second)) it = parkedShove.erase(it);
+      else ++it;
+    }
+    auto findTraffic = [&](uint32_t uid) -> TrafficCar* {
+      for (auto& tc : traffic)
+        if (tc.uid == uid) return &tc;
+      return nullptr;
+    };
+    for (auto it = trafficShove.begin(); it != trafficShove.end();) {
+      TrafficCar* tc = findTraffic(it->first);
+      if (!tc || !slide(tc->car, it->second)) it = trafficShove.erase(it);
+      else ++it;
+    }
+    for (auto it = trafficStun.begin(); it != trafficStun.end();) {
+      TrafficCar* tc = findTraffic(it->first);
+      it->second += dt;
+      if (!tc || it->second > 2.5f) {
+        it = trafficStun.erase(it);
+        continue;
+      }
+      float cap = it->second < 1.5f ? 0.f : (it->second - 1.5f) * 8.f;  // stands still, then pulls away
+      tc->speed = std::min(tc->speed, cap);
+      ++it;
+    }
   }
   // Horizontal gap between the player and a car's footprint (0 when touching or inside).
   float carGap(const ParkedCar& pc) const {
@@ -2778,6 +2909,10 @@ class Renderer {
     activeCar.minZ = gm.minZ;
     activeCar.halfW = std::max(0.6f, 0.5f * (gm.bmax[0] - gm.bmin[0]));
     activeCar.halfL = std::max(1.2f, 0.5f * (gm.bmax[1] - gm.bmin[1]));
+    std::copy(gm.bmin, gm.bmin + 3, activeCar.bmin);
+    std::copy(gm.bmax, gm.bmax + 3, activeCar.bmax);
+    if (auto vd = pop.vehicles.find(pc.id); vd != pop.vehicles.end())
+      activeCar.wheelRadius = std::max(0.25f, 0.5f * vd->second.wheelScaleR);
     std::memcpy(activeCar.col, pc.col, sizeof activeCar.col);
     activeCar.grounded = true;
     if (fromTraffic) {
@@ -4027,6 +4162,8 @@ static void stepGame(Renderer& r, const sa::PlayerInput& in, float dt, const sa:
     sa::VehicleInput vi = vehIn ? *vehIn : sa::VehicleInput{};
     r.lastVehIn = vi;
     r.activeCar.update(r.collision, r.handlingFor(r.activeCar.defId), vi, dt);
+    r.collideActiveCar();
+    r.updateShovedCars(dt);
     r.player.pos = r.activeCar.pos;
     if (std::fabs(r.activeCar.speed) > 1.5f) {
       float wantYaw = r.activeCar.angle + (r.activeCar.speed >= 0 ? 1.5707963f : -1.5707963f);
@@ -4225,6 +4362,10 @@ static int runSnapshot(Renderer& r, const std::string& out, int w, int h) {
           r.activeCar.minZ = gm.minZ;
           r.activeCar.halfW = std::max(0.6f, 0.5f * (gm.bmax[0] - gm.bmin[0]));
           r.activeCar.halfL = std::max(1.2f, 0.5f * (gm.bmax[1] - gm.bmin[1]));
+          std::copy(gm.bmin, gm.bmin + 3, r.activeCar.bmin);
+          std::copy(gm.bmax, gm.bmax + 3, r.activeCar.bmax);
+          if (auto vd = r.pop.vehicles.find(kv.second.id); vd != r.pop.vehicles.end())
+            r.activeCar.wheelRadius = std::max(0.25f, 0.5f * vd->second.wheelScaleR);
           r.activeCar.grounded = true;
           r.driving = true;
           break;
